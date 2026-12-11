@@ -24,6 +24,7 @@ const pdmBomCli_1 = require("./interface/pdmBomCli");
 const SCRIPT_ID = 1;
 const PORT = process.env.PORT ?? 3000;
 const FRONTEND_DIST = node_path_1.default.join(__dirname, "frontend/dist");
+const FILTER_OUT_DISTINTA_PATH = node_path_1.default.join(__dirname, "filter_out_distinta.txt");
 const app = (0, express_1.default)();
 app.use((0, compression_1.default)({ filter: (req, res) => req.path !== "/api/console/stream" && compression_1.default.filter(req, res) }));
 app.use(express_1.default.json());
@@ -254,6 +255,28 @@ api.post("/distinta", async (_req, res) => {
 function stripLeadingZero(code) {
     return code.length > 1 && code.startsWith("0") ? code.slice(1) : code;
 }
+// Code prefixes to drop from the comparison entirely (one per line in filter_out_distinta.txt,
+// e.g. "10*" hides every code starting with "10") - for known-noisy codes (standard hardware,
+// etc.) that shouldn't show up as mismatches. Re-read on every request so edits to the file take
+// effect without restarting the service.
+function loadFilterOutPrefixes() {
+    let contents;
+    try {
+        contents = node_fs_1.default.readFileSync(FILTER_OUT_DISTINTA_PATH, "utf8");
+    }
+    catch {
+        return [];
+    }
+    return contents
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && !line.startsWith("#"))
+        .map((line) => (line.endsWith("*") ? line.slice(0, -1) : line));
+}
+function isFilteredOut(code, prefixes) {
+    const normalized = stripLeadingZero(code);
+    return prefixes.some((prefix) => normalized.startsWith(prefix));
+}
 // Joins the PDM and LN BOM lines for one part by code (falling back to the leading-zero-stripped
 // form when a direct match misses), and flags a row red-worthy ("mismatch") whenever a code is
 // missing on either side or the quantities don't agree.
@@ -293,19 +316,116 @@ function compareBoms(pdmLines, lnLines) {
 // Compares a part's PDM (SOLIDWORKS, as-built) BOM against its LN/Infor (ERP) BOM, one row per
 // component code found on either side - see service/Program.cs's RunDistinta (PDM) and
 // distinta.sql (LN, now parameterized in erp_bom.ts) for where each side's data comes from.
+// `configuration` is optional (RunDistinta falls back to its own "Default" when omitted) - see
+// GET /distinta/configurations for listing what's actually available for a given code.
 api.get("/distinta/compare", async (req, res) => {
     const code = typeof req.query.code === "string" ? req.query.code.trim() : "";
+    const configuration = typeof req.query.configuration === "string" ? req.query.configuration.trim() : undefined;
     if (!code) {
         res.status(400).json({ error: "code is required" });
         return;
     }
     const erp = new erp_sql_1.ErpSql();
     try {
-        const [lnLines, pdmLines] = await Promise.all([(0, erp_bom_1.getLnBom)(erp, code), (0, pdmBomCli_1.getPdmBom)(code)]);
-        res.json(compareBoms(pdmLines, lnLines));
+        const [lnLines, pdmLines] = await Promise.all([(0, erp_bom_1.getLnBom)(erp, code), (0, pdmBomCli_1.getPdmBom)(code, configuration)]);
+        const filterPrefixes = loadFilterOutPrefixes();
+        const rows = compareBoms(pdmLines, lnLines).filter((row) => !isFilteredOut(row.code, filterPrefixes));
+        res.json(rows);
     }
     catch (err) {
         res.status(502).json({ error: `BOM comparison failed: ${err instanceof Error ? err.message : String(err)}` });
+    }
+    finally {
+        await erp.close();
+    }
+});
+// Lists the SOLIDWORKS configurations PDM knows about for a part code (service/Program.cs's
+// RunConfigurations) - the Distinta page's configuration dropdown. Includes PDM's "@" sentinel
+// ("the file's active configuration") alongside real names like "Default"; the frontend decides
+// how to label/filter that.
+api.get("/distinta/configurations", async (req, res) => {
+    const code = typeof req.query.code === "string" ? req.query.code.trim() : "";
+    if (!code) {
+        res.status(400).json({ error: "code is required" });
+        return;
+    }
+    try {
+        const configurations = await (0, pdmBomCli_1.getPdmConfigurations)(code);
+        res.json(configurations);
+    }
+    catch (err) {
+        res.status(502).json({ error: `PDM configuration lookup failed: ${err instanceof Error ? err.message : String(err)}` });
+    }
+});
+// Flat or tree BOM for an entire HV project (e.g. "HV09250"), from a single source rather than a
+// PDM-vs-LN comparison - the HV page's data source. A project code isn't itself a PDM file or a
+// distinct BOM root - LN's ttipcs025100 links the project to its real top-level item code(s)
+// (e.g. "3815806630"), each of whose own BOM (in either PDM or LN) already contains everything
+// under it. A project can have more than one such machine (see getProjectTopItems), so PDM:
+// resolve all of them via getProjectTopItems, then reuse the exact same getPdmBom/getPdmBomTree
+// paths /distinta/compare already uses for a plain part code - once per machine. Flat mode sums
+// duplicate codes across machines (order doesn't matter, there's no tree to preserve); tree mode
+// just concatenates each machine's own tree in turn (each with its own level-0 root) and keeps
+// their internal order, since re-sorting would destroy the hierarchy. LN isn't implemented yet -
+// see scripts/syncProjects.ts's fetchLeafProjectPairs for the project-number-based explosion that
+// side will eventually reuse (getLnBom could also just be called with each resolved item code).
+api.get("/hv/bom", async (req, res) => {
+    const code = typeof req.query.code === "string" ? req.query.code.trim() : "";
+    const source = typeof req.query.source === "string" ? req.query.source.trim().toLowerCase() : "";
+    const view = typeof req.query.view === "string" ? req.query.view.trim().toLowerCase() : "flat";
+    if (!code) {
+        res.status(400).json({ error: "code is required" });
+        return;
+    }
+    if (source !== "pdm" && source !== "ln") {
+        res.status(400).json({ error: "source must be 'pdm' or 'ln'" });
+        return;
+    }
+    if (view !== "flat" && view !== "tree") {
+        res.status(400).json({ error: "view must be 'flat' or 'tree'" });
+        return;
+    }
+    if (source === "ln") {
+        res.status(501).json({ error: "LN source for /hv/bom is not implemented yet" });
+        return;
+    }
+    const erp = new erp_sql_1.ErpSql();
+    try {
+        const topItems = await (0, erp_bom_1.getProjectTopItems)(erp, code);
+        if (topItems.length === 0) {
+            res.status(404).json({ error: `No top assembly found in LN for code "${code}"` });
+            return;
+        }
+        const filterPrefixes = loadFilterOutPrefixes();
+        if (view === "tree") {
+            const treeGroups = await Promise.all(topItems.map((item) => (0, pdmBomCli_1.getPdmBomTree)(item)));
+            const treeRows = treeGroups
+                .flat()
+                .filter((line) => !isFilteredOut(line.code, filterPrefixes))
+                .map((line) => ({
+                level: line.level,
+                code: line.code,
+                ownQuantity: line.ownQuantity,
+                totalQuantity: line.totalQuantity,
+            }));
+            res.json(treeRows);
+            return;
+        }
+        const pdmLineGroups = await Promise.all(topItems.map((item) => (0, pdmBomCli_1.getPdmBom)(item)));
+        const merged = new Map();
+        for (const lines of pdmLineGroups) {
+            for (const line of lines) {
+                merged.set(line.code, (merged.get(line.code) ?? 0) + line.quantity);
+            }
+        }
+        const rows = [...merged]
+            .map(([lineCode, quantity]) => ({ code: lineCode, quantity }))
+            .filter((line) => !isFilteredOut(line.code, filterPrefixes))
+            .sort((a, b) => a.code.localeCompare(b.code));
+        res.json(rows);
+    }
+    catch (err) {
+        res.status(502).json({ error: `PDM BOM lookup failed: ${err instanceof Error ? err.message : String(err)}` });
     }
     finally {
         await erp.close();

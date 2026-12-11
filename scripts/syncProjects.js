@@ -3,6 +3,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.run = run;
 const node_sqlite_1 = require("node:sqlite");
 const erp_sql_1 = require("../interface/erp_sql");
+const blowRegardless_1 = require("../interface/blowRegardless");
+const neverBlowBeyond_1 = require("../interface/neverBlowBeyond");
 const DB_PATH = "C:\\db\\conformita.db";
 /**
  * Explodes the BOM of every currently-active HV%% project down to its leaf items, the same
@@ -11,6 +13,10 @@ const DB_PATH = "C:\\db\\conformita.db";
  * Validated against data_raw/29-example.csv (exact match for code 290015110177 -> 19 projects).
  */
 async function fetchLeafProjectPairs(erp) {
+    const blowPrefixes = (0, blowRegardless_1.loadBlowRegardlessPrefixes)();
+    const parentBlow = (0, blowRegardless_1.blowRegardlessClause)("p.sitm_clean", blowPrefixes.length);
+    const neverBlowPrefixes = (0, neverBlowBeyond_1.loadNeverBlowBeyondPrefixes)();
+    const parentNeverBlow = (0, neverBlowBeyond_1.neverBlowBeyondClause)("p.sitm_clean", neverBlowPrefixes.length);
     return erp.query(`
         SET NOCOUNT ON;
         DECLARE @MaxLevel INT = 7;
@@ -52,7 +58,8 @@ async function fetchLeafProjectPairs(erp) {
             INNER JOIN [erpdb].[dbo].[ttcibd001100] AS d ON d.t_item = b.t_sitm
             WHERE p.t_hielv < @MaxLevel
               AND b.t_exdt > @DataRef
-              AND p.kitm_num = 2
+              AND NOT ${parentNeverBlow}
+              AND (p.kitm_num = 2 OR ${parentBlow})
         )
         SELECT DISTINCT
              LTRIM(RTRIM(r.sitm_clean))                  AS code,
@@ -60,7 +67,7 @@ async function fetchLeafProjectPairs(erp) {
         FROM RecursiveBOM AS r
         INNER JOIN [erpdb].[dbo].[tticpr007100] AS k ON k.t_item = r.t_sitm
         OPTION (MAXRECURSION 50);
-    `);
+    `, { ...(0, blowRegardless_1.blowRegardlessParams)(blowPrefixes), ...(0, neverBlowBeyond_1.neverBlowBeyondParams)(neverBlowPrefixes) });
 }
 function stripExtension(code) {
     const idx = code.lastIndexOf(".");

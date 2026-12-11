@@ -8,6 +8,7 @@ const NAV_LINKS = [
     { to: "/console", label: "Console" },
     { to: "/distinta", label: "Checkin" },
     { to: "/distinta-bom", label: "Distinta" },
+    { to: "/hv", label: "HV" },
 ];
 
 interface PageHeaderProps {

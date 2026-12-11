@@ -1,5 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { ErpSql } from "../interface/erp_sql";
+import { loadBlowRegardlessPrefixes, blowRegardlessParams, blowRegardlessClause } from "../interface/blowRegardless";
+import { loadNeverBlowBeyondPrefixes, neverBlowBeyondParams, neverBlowBeyondClause } from "../interface/neverBlowBeyond";
 
 const DB_PATH = "C:\\db\\conformita.db";
 
@@ -15,6 +17,12 @@ interface LeafProjectRow {
  * Validated against data_raw/29-example.csv (exact match for code 290015110177 -> 19 projects).
  */
 async function fetchLeafProjectPairs(erp: ErpSql): Promise<LeafProjectRow[]> {
+    const blowPrefixes = loadBlowRegardlessPrefixes();
+    const parentBlow = blowRegardlessClause("p.sitm_clean", blowPrefixes.length);
+
+    const neverBlowPrefixes = loadNeverBlowBeyondPrefixes();
+    const parentNeverBlow = neverBlowBeyondClause("p.sitm_clean", neverBlowPrefixes.length);
+
     return erp.query<LeafProjectRow>(`
         SET NOCOUNT ON;
         DECLARE @MaxLevel INT = 7;
@@ -56,7 +64,8 @@ async function fetchLeafProjectPairs(erp: ErpSql): Promise<LeafProjectRow[]> {
             INNER JOIN [erpdb].[dbo].[ttcibd001100] AS d ON d.t_item = b.t_sitm
             WHERE p.t_hielv < @MaxLevel
               AND b.t_exdt > @DataRef
-              AND p.kitm_num = 2
+              AND NOT ${parentNeverBlow}
+              AND (p.kitm_num = 2 OR ${parentBlow})
         )
         SELECT DISTINCT
              LTRIM(RTRIM(r.sitm_clean))                  AS code,
@@ -64,7 +73,7 @@ async function fetchLeafProjectPairs(erp: ErpSql): Promise<LeafProjectRow[]> {
         FROM RecursiveBOM AS r
         INNER JOIN [erpdb].[dbo].[tticpr007100] AS k ON k.t_item = r.t_sitm
         OPTION (MAXRECURSION 50);
-    `);
+    `, { ...blowRegardlessParams(blowPrefixes), ...neverBlowBeyondParams(neverBlowPrefixes) });
 }
 
 function stripExtension(code: string): string {

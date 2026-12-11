@@ -11,6 +11,9 @@ import type {
     RunningTask,
     DistintaQueueItem,
     BomCompareRow,
+    HvBomLine,
+    HvBomTreeLine,
+    HvBomSource,
 } from "./types";
 
 const API_BASE = "/api";
@@ -120,9 +123,32 @@ export function getDistinta(): Promise<DistintaQueueItem[]> {
 }
 
 /** Compares `code`'s PDM (SOLIDWORKS as-built) BOM against its LN/Infor (ERP) BOM, one row per
- * component found on either side. Can take a while - it shells out to PdmThumbnailService.exe. */
-export function compareBom(code: string): Promise<BomCompareRow[]> {
-    return request<BomCompareRow[]>(`/distinta/compare?code=${encodeURIComponent(code)}`);
+ * component found on either side. `configuration` is optional - backend/app.ts falls back to
+ * RunDistinta's own "Default" when omitted. Can take a while - it shells out to
+ * PdmThumbnailService.exe. */
+export function compareBom(code: string, configuration?: string): Promise<BomCompareRow[]> {
+    const configParam = configuration ? `&configuration=${encodeURIComponent(configuration)}` : "";
+    return request<BomCompareRow[]>(`/distinta/compare?code=${encodeURIComponent(code)}${configParam}`);
+}
+
+/** SOLIDWORKS configurations PDM knows about for `code` (backend/app.ts's RunConfigurations
+ * wiring) - the Distinta page's configuration dropdown. Includes PDM's "@" sentinel ("the file's
+ * active configuration") alongside real names like "Default". */
+export function getDistintaConfigurations(code: string): Promise<string[]> {
+    return request<string[]>(`/distinta/configurations?code=${encodeURIComponent(code)}`);
+}
+
+/** Flat BOM for an entire HV project's top assembly/assemblies (e.g. "HV09250"), from a single
+ * source - the HV page's data source. `source: "ln"` currently 501s (backend/app.ts hasn't
+ * implemented it yet). */
+export function getHvBom(code: string, source: HvBomSource): Promise<HvBomLine[]> {
+    return request<HvBomLine[]>(`/hv/bom?code=${encodeURIComponent(code)}&source=${source}&view=flat`);
+}
+
+/** Same as getHvBom but every BOM row (not just leaves), in source order with each row's tree
+ * `level` - the HV page's tree-view toggle. */
+export function getHvBomTree(code: string, source: HvBomSource): Promise<HvBomTreeLine[]> {
+    return request<HvBomTreeLine[]>(`/hv/bom?code=${encodeURIComponent(code)}&source=${source}&view=tree`);
 }
 
 /** Full backlog (up to the last 1000 lines) of everything logged via console.log/console.error

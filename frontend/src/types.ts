@@ -182,6 +182,26 @@ export interface BomCompareRow {
     mismatch: boolean;
 }
 
+export type HvBomSource = "pdm" | "ln";
+export type HvBomView = "flat" | "tree";
+
+// Mirrors backend/app.ts's HvBomLine - one row per component code in GET /api/hv/bom?code=...,
+// the flat BOM for an entire HV project's top assembly(ies) from a single source (PDM or LN).
+export interface HvBomLine {
+    code: string;
+    quantity: number;
+}
+
+// Mirrors backend/app.ts's HvBomTreeLine - one row per BOM entry (not just leaves), in the order
+// the source reports them - `level` is what lets the frontend indent/rebuild the tree structure
+// without the backend building a nested object graph.
+export interface HvBomTreeLine {
+    level: number;
+    code: string;
+    ownQuantity: number;
+    totalQuantity: number;
+}
+
 // Mirrors backend/interface/pdm_sql.ts's RunningTask - a PDM Operations tab task that's queued
 // or actively running (EndTime IS NULL).
 export interface RunningTask {

@@ -16,6 +16,27 @@ INSERT INTO @Lista (code) VALUES
 --  ,('XXXXXXX  YYYYYYYYYY')   --002
 ;
 
+---------------------------- Prefixos que devem SEMPRE ser explodidos, independente de t_kitm -
+-- para itens que o LN classifica como "Acq" mas que na prática são agrupamentos "pass-through"
+-- (ex.: 6050095013/6050095016, que escondiam 2025061806 por baixo). Não há uma coluna confiável
+-- de ghost/phantom em ttibom010100/ttcibd001100 para detectar isso automaticamente (t_cpha
+-- parecia promissor mas acabou sendo outra coisa, provavelmente fase de operação de roteiro, e
+-- causou regressões) - por isso é uma lista mantida à mão. Manter em sincronia com
+-- blow_regardless.txt / interface/blowRegardless.ts.
+DECLARE @BlowRegardless TABLE (prefix VARCHAR(50) PRIMARY KEY);
+INSERT INTO @BlowRegardless (prefix) VALUES
+     ('60')
+;
+
+---------------------------- Prefixos que NUNCA devem ser explodidos, mesmo sendo "Pro" ou
+-- estando em @BlowRegardless - para itens cujo "filho" não é conteúdo de BOM real (ex.: 73* -
+-- itens semiacabados cujo único filho é só a matéria-prima da qual são usinados). Tem prioridade
+-- sobre tudo o resto. Manter em sincronia com never_blow_beyond.txt / interface/neverBlowBeyond.ts.
+DECLARE @NeverBlowBeyond TABLE (prefix VARCHAR(50) PRIMARY KEY);
+INSERT INTO @NeverBlowBeyond (prefix) VALUES
+     ('73')
+;
+
 IF OBJECT_ID('tempdb..#BomToExplode') IS NOT NULL DROP TABLE #BomToExplode;
 IF OBJECT_ID('tempdb..#Bom')          IS NOT NULL DROP TABLE #Bom;
 
@@ -59,7 +80,7 @@ WITH RecursiveBOM AS (
 
     UNION ALL
 
-    ------------------------ Níveis seguintes (só abaixo de itens "Pro")
+    ------------------------ Níveis seguintes (abaixo de itens "Pro" OU prefixos de @BlowRegardless)
     SELECT
         p.Lv0_mitm,
         p.Lv0_clean,
@@ -77,7 +98,8 @@ WITH RecursiveBOM AS (
                                 ELSE LTRIM(b.t_sitm) END AS VARCHAR(50)) AS sitm_clean) AS c
     WHERE p.t_hielv < @MaxLevel
       AND b.t_exdt  > @DataRef
-      AND p.kitm_num = 2
+      AND NOT EXISTS (SELECT 1 FROM @NeverBlowBeyond AS nb WHERE p.sitm_clean LIKE nb.prefix + '%')
+      AND (p.kitm_num = 2 OR EXISTS (SELECT 1 FROM @BlowRegardless AS bl WHERE p.sitm_clean LIKE bl.prefix + '%'))
 )
 ---------------------------- Materializar a explosão + marcar folhas
 SELECT
@@ -89,11 +111,16 @@ SELECT
     ,r.kitm_num
     ,r.t_hielv
     ,ch.TemFilhos
-    -- Folha = não foi explodido mais abaixo pela recursão
-    ,CAST(CASE WHEN r.kitm_num = 2 AND r.t_hielv < @MaxLevel AND ch.TemFilhos = 1
+    -- Folha = não foi explodido mais abaixo pela recursão (nem "Pro" nem prefixo de @BlowRegardless,
+    -- ou está em @NeverBlowBeyond, que tem prioridade sobre os dois)
+    ,CAST(CASE WHEN NOT EXISTS (SELECT 1 FROM @NeverBlowBeyond AS nb WHERE r.sitm_clean LIKE nb.prefix + '%')
+               AND (r.kitm_num = 2 OR EXISTS (SELECT 1 FROM @BlowRegardless AS bl WHERE r.sitm_clean LIKE bl.prefix + '%'))
+               AND r.t_hielv < @MaxLevel AND ch.TemFilhos = 1
                THEN 0 ELSE 1 END AS BIT)                                AS IsFolha
-    -- "Pro" com filhos válidos, mas cortado por @MaxLevel -> flat incompleto
-    ,CAST(CASE WHEN r.kitm_num = 2 AND r.t_hielv >= @MaxLevel AND ch.TemFilhos = 1
+    -- "Pro"/blow-regardless (e não em @NeverBlowBeyond) com filhos válidos, mas cortado por @MaxLevel -> flat incompleto
+    ,CAST(CASE WHEN NOT EXISTS (SELECT 1 FROM @NeverBlowBeyond AS nb WHERE r.sitm_clean LIKE nb.prefix + '%')
+               AND (r.kitm_num = 2 OR EXISTS (SELECT 1 FROM @BlowRegardless AS bl WHERE r.sitm_clean LIKE bl.prefix + '%'))
+               AND r.t_hielv >= @MaxLevel AND ch.TemFilhos = 1
                THEN 1 ELSE 0 END AS BIT)                                AS Truncado
 INTO #Bom
 FROM RecursiveBOM AS r

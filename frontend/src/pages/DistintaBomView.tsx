@@ -4,9 +4,17 @@ import { AgGridReact } from "ag-grid-react";
 import { AllCommunityModule, ModuleRegistry, themeQuartz, type ColDef } from "ag-grid-community";
 import { PageHeader } from "../components/PageHeader";
 import { ChartSpinner } from "../components/ChartSpinner";
-import { compareBom } from "../api";
+import { compareBom, getDistintaConfigurations } from "../api";
 import type { BomCompareRow } from "../types";
 import "./DistintaBomView.css";
+
+const DEFAULT_CONFIGURATION = "Default";
+
+// PDM's "@" sentinel means "the file's active configuration" rather than a real named one - label
+// it so it doesn't look like a typo'd configuration name in the dropdown.
+function configurationLabel(name: string): string {
+    return name === "@" ? "@ (configurazione attiva)" : name;
+}
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 
@@ -38,12 +46,17 @@ export function DistintaBomView() {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
-    async function runCompare(partCode: string) {
+    const [configurations, setConfigurations] = useState<string[] | null>(null);
+    const [configuration, setConfiguration] = useState(DEFAULT_CONFIGURATION);
+    const [configsLoading, setConfigsLoading] = useState(false);
+    const [configsError, setConfigsError] = useState<string | null>(null);
+
+    async function runCompare(partCode: string, partConfiguration: string) {
         setLoading(true);
         setError(null);
         setRows(null);
         try {
-            setRows(await compareBom(partCode));
+            setRows(await compareBom(partCode, partConfiguration));
         } catch (err) {
             setError(err instanceof Error ? err.message : String(err));
         } finally {
@@ -51,17 +64,56 @@ export function DistintaBomView() {
         }
     }
 
+    // Lists the configurations PDM actually has for the current code and picks a sensible
+    // default: "Default" if present, otherwise the first real (non-"@") one, otherwise whatever's
+    // first. Separate from running the comparison - the user reviews/changes the selection before
+    // pressing "Confronta".
+    async function loadConfigurations(partCode: string) {
+        setConfigsLoading(true);
+        setConfigsError(null);
+        try {
+            const list = await getDistintaConfigurations(partCode);
+            setConfigurations(list);
+            const preferred = list.includes(DEFAULT_CONFIGURATION)
+                ? DEFAULT_CONFIGURATION
+                : (list.find((name) => name !== "@") ?? list[0] ?? DEFAULT_CONFIGURATION);
+            setConfiguration(preferred);
+        } catch (err) {
+            setConfigsError(err instanceof Error ? err.message : String(err));
+        } finally {
+            setConfigsLoading(false);
+        }
+    }
+
     // Arriving from the Checkin page's "Distinta" button (?code=...) - prefill and run right
-    // away instead of making the user retype the code and press Confronta again.
+    // away (with the default configuration) instead of making the user retype the code and press
+    // Confronta again.
     useEffect(() => {
         const paramCode = searchParams.get("code");
         if (!paramCode) {
             return;
         }
         setCode(paramCode);
-        runCompare(paramCode);
+        runCompare(paramCode, DEFAULT_CONFIGURATION);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [searchParams.get("code")]);
+
+    function handleCodeChange(value: string) {
+        setCode(value);
+        // A different code invalidates whatever configuration list/selection was loaded for the
+        // previous one.
+        setConfigurations(null);
+        setConfigsError(null);
+        setConfiguration(DEFAULT_CONFIGURATION);
+    }
+
+    function handleLoadConfigurations() {
+        const trimmed = code.trim();
+        if (!trimmed) {
+            return;
+        }
+        loadConfigurations(trimmed);
+    }
 
     function handleSubmit(event: FormEvent) {
         event.preventDefault();
@@ -69,7 +121,7 @@ export function DistintaBomView() {
         if (!trimmed) {
             return;
         }
-        runCompare(trimmed);
+        runCompare(trimmed, configuration);
     }
 
     const mismatchCount = rows?.filter((row) => row.mismatch).length ?? 0;
@@ -85,13 +137,42 @@ export function DistintaBomView() {
                             type="text"
                             placeholder="es. 290074216187"
                             value={code}
-                            onChange={(event) => setCode(event.target.value)}
+                            onChange={(event) => handleCodeChange(event.target.value)}
                         />
                     </label>
+
+                    <label>
+                        Configurazione
+                        <div className="distinta-bom-config">
+                            <select
+                                value={configuration}
+                                onChange={(event) => setConfiguration(event.target.value)}
+                                disabled={!configurations}
+                            >
+                                {(configurations ?? [DEFAULT_CONFIGURATION]).map((name) => (
+                                    <option key={name} value={name}>
+                                        {configurationLabel(name)}
+                                    </option>
+                                ))}
+                            </select>
+                            <button
+                                type="button"
+                                onClick={handleLoadConfigurations}
+                                disabled={configsLoading || !code.trim()}
+                            >
+                                {configsLoading ? "..." : "Configurazioni"}
+                            </button>
+                        </div>
+                    </label>
+
                     <button type="submit" disabled={loading || !code.trim()}>
                         {loading ? "Confronto in corso..." : "Confronta"}
                     </button>
                 </form>
+
+                {configsError && (
+                    <p className="distinta-bom-error">Caricamento configurazioni non riuscito: {configsError}</p>
+                )}
 
                 {error && <p className="distinta-bom-error">Confronto non riuscito: {error}</p>}
 

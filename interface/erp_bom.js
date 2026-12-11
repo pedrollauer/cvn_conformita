@@ -1,6 +1,42 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.getProjectTopItems = getProjectTopItems;
 exports.getLnBom = getLnBom;
+const blowRegardless_1 = require("./blowRegardless");
+const neverBlowBeyond_1 = require("./neverBlowBeyond");
+/**
+ * Resolves an HV project code (e.g. "HV09250") to its real top-level item code(s) (e.g.
+ * "3815806630") via LN's ttipcs025100 (t_cprj -> t_item) - the same project table
+ * scripts/syncProjects.ts seeds its leaf explosion from. LN stores t_item as the project code and
+ * the real item code concatenated with padding in one fixed-width field (e.g.
+ * "HV09250  3815806630"); PDM's own file for that assembly is just the real item code alone, with
+ * no project prefix at all (confirmed against the live vault: PDM has "3815806630.SLDASM", not
+ * anything starting with "HV09250").
+ *
+ * A project can have many ttipcs025100 rows, not just one - most are sub-modules/components
+ * (e.g. "HV08884  ROB5572002", "HV08884  DAT5574001"), not independent top assemblies, but a
+ * project can genuinely have more than one real machine too (confirmed against the live vault:
+ * HV08884 has four, "3455405569"/"3455405571"/"3455805568"/"3455805570"). Only codes starting
+ * with "3" - Cavanna's top-level machine code convention - are returned; everything else is a
+ * sub-module reachable through one of those machines' own BOM, not a separate root. Empty array
+ * if the project isn't found or has no "3"-prefixed item.
+ */
+async function getProjectTopItems(erp, projectCode) {
+    const rows = await erp.query(`SELECT p.t_item
+         FROM [erpdb].[dbo].[ttipcs025100] AS p
+         WHERE LTRIM(RTRIM(p.t_cprj)) = @projectCode`, { projectCode: projectCode.trim() });
+    const trimmedProjectCode = projectCode.trim();
+    const items = [];
+    for (const row of rows) {
+        const rawItem = row.t_item;
+        const withoutPrefix = rawItem.startsWith(trimmedProjectCode) ? rawItem.slice(trimmedProjectCode.length) : rawItem;
+        const cleaned = withoutPrefix.trim();
+        if (cleaned.startsWith("3")) {
+            items.push(cleaned);
+        }
+    }
+    return items;
+}
 /**
  * Flat (leaf-level) BOM for a single ERP item code - ported from distinta.sql, which hardcoded
  * the item in a @Lista list (@SelectionOption = 1, single-item case only). Same recursive
@@ -11,6 +47,12 @@ exports.getLnBom = getLnBom;
  * stays inside ErpSql.query's read-only statement check.
  */
 async function getLnBom(erp, code) {
+    const blowPrefixes = (0, blowRegardless_1.loadBlowRegardlessPrefixes)();
+    const parentBlow = (0, blowRegardless_1.blowRegardlessClause)("p.sitm_clean", blowPrefixes.length);
+    const selfBlow = (0, blowRegardless_1.blowRegardlessClause)("r.sitm_clean", blowPrefixes.length);
+    const neverBlowPrefixes = (0, neverBlowBeyond_1.loadNeverBlowBeyondPrefixes)();
+    const parentNeverBlow = (0, neverBlowBeyond_1.neverBlowBeyondClause)("p.sitm_clean", neverBlowPrefixes.length);
+    const selfNeverBlow = (0, neverBlowBeyond_1.neverBlowBeyondClause)("r.sitm_clean", neverBlowPrefixes.length);
     return erp.query(`SET NOCOUNT ON;
         DECLARE @MaxLevel INT = 7;
         DECLARE @DataRef DATETIME = DATEADD(DAY, -1, GETDATE());
@@ -53,15 +95,18 @@ async function getLnBom(erp, code) {
             INNER JOIN [erpdb].[dbo].[ttcibd001100] AS d ON d.t_item = b.t_sitm
             WHERE p.t_hielv < @MaxLevel
               AND b.t_exdt > @DataRef
-              AND p.kitm_num = 2
+              AND NOT ${parentNeverBlow}
+              AND (p.kitm_num = 2 OR ${parentBlow})
         ),
         Leaves AS (
-            -- Same "IsFolha" rule as distinta.sql: a "Pro" (sub-assembly) row that still had
-            -- children below @MaxLevel was exploded further, so it isn't itself a final BOM line.
+            -- Same "IsFolha" rule as distinta.sql: a "Pro" (sub-assembly) row, or a row whose
+            -- code is in blow_regardless.txt, that still had children below @MaxLevel was
+            -- exploded further, so it isn't itself a final BOM line - unless its code is in
+            -- never_blow_beyond.txt, which overrides both and always keeps it a leaf.
             SELECT
                 r.sitm_clean,
                 r.t_qtot,
-                CAST(CASE WHEN r.kitm_num = 2 AND r.t_hielv < @MaxLevel AND EXISTS (
+                CAST(CASE WHEN NOT ${selfNeverBlow} AND (r.kitm_num = 2 OR ${selfBlow}) AND r.t_hielv < @MaxLevel AND EXISTS (
                         SELECT 1
                         FROM [erpdb].[dbo].[ttibom010100] AS x
                         INNER JOIN [erpdb].[dbo].[ttcibd001100] AS xd ON xd.t_item = x.t_sitm
@@ -76,6 +121,6 @@ async function getLnBom(erp, code) {
         WHERE IsFolha = 1
         GROUP BY sitm_clean
         ORDER BY code
-        OPTION (MAXRECURSION 50);`, { code });
+        OPTION (MAXRECURSION 50);`, { code, ...(0, blowRegardless_1.blowRegardlessParams)(blowPrefixes), ...(0, neverBlowBeyond_1.neverBlowBeyondParams)(neverBlowPrefixes) });
 }
 //# sourceMappingURL=erp_bom.js.map

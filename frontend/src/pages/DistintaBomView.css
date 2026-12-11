@@ -25,7 +25,8 @@
     color: var(--text-secondary);
 }
 
-.distinta-bom-form input {
+.distinta-bom-form input,
+.distinta-bom-form select {
     padding: 0.4rem 0.5rem;
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -35,7 +36,40 @@
     width: 16rem;
 }
 
-.distinta-bom-form button {
+.distinta-bom-form select:disabled {
+    opacity: 0.6;
+}
+
+.distinta-bom-config {
+    display: flex;
+    gap: 0.4rem;
+}
+
+.distinta-bom-config select {
+    width: 12rem;
+}
+
+.distinta-bom-config button {
+    padding: 0.4rem 0.6rem;
+    border: 1px solid var(--border);
+    background: var(--surface-1);
+    color: var(--text-primary);
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 0.8rem;
+    white-space: nowrap;
+}
+
+.distinta-bom-config button:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--series-1) 10%, var(--surface-1));
+}
+
+.distinta-bom-config button:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+.distinta-bom-form > button {
     padding: 0.45rem 0.9rem;
     border: 1px solid var(--series-1);
     background: var(--series-1);
@@ -45,7 +79,7 @@
     font-size: 0.85rem;
 }
 
-.distinta-bom-form button:disabled {
+.distinta-bom-form > button:disabled {
     opacity: 0.6;
     cursor: default;
 }
