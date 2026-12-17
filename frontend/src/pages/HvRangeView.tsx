@@ -1,24 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
 import { AgGridReact } from "ag-grid-react";
-import { AllCommunityModule, ModuleRegistry, themeQuartz, type ColDef, type ValueFormatterParams } from "ag-grid-community";
+import { AllCommunityModule, ModuleRegistry, themeQuartz, type ColDef } from "ag-grid-community";
 import { PageHeader } from "../components/PageHeader";
 import { ChartSpinner } from "../components/ChartSpinner";
 import { HvSlider } from "../components/HvSlider";
+import { ProjectCostBarPane, type ProjectTotal } from "../components/ProjectCostBarPane";
 import { TreeCodeCell, type TreeGridContext } from "../components/TreeCodeCell";
 import { useTreeCollapse, type DisplayTreeRow } from "../hooks/useTreeCollapse";
 import { getHvDbBom, getHvDbBomTree, getHvDbRange } from "../api";
 import { exportToXlsx, type XlsxColumn } from "../utils/exportXlsx";
-import type { HvBomSource, HvBomView, HvDbBomRow, HvDbBomTreeRow, InflationMethod, ProjectRange } from "../types";
+import type { HvBomSource, HvBomView, HvDbBomRow, HvDbBomTreeRow, ProjectRange } from "../types";
 import "./HvRangeView.css";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
-
-function adjustedPriceFormatter(params: ValueFormatterParams<HvDbBomRow, number | null>): string {
-    if (params.value == null) {
-        return params.data?.lastPurchaseUnitPrice == null ? "" : "—";
-    }
-    return params.value.toLocaleString("it-IT", { maximumFractionDigits: 2 });
-}
 
 // Single consolidated "Prezzo" column - a real purchase price when there is one, LN's standing
 // estimate (tticpr007100) marked "(stima LN)" otherwise, replacing what used to be two separate
@@ -75,14 +69,6 @@ const FLAT_COLUMN_DEFS: ColDef<HvDbBomRow>[] = [
         },
     },
     {
-        field: "inflationAdjustedPrice",
-        headerName: "Prezzo corretto",
-        flex: 1,
-        minWidth: 130,
-        filter: "agNumberColumnFilter",
-        valueFormatter: adjustedPriceFormatter,
-    },
-    {
         field: "presentValueNic",
         headerName: "Valore attuale (NIC, EUR)",
         flex: 1,
@@ -100,24 +86,6 @@ const FLAT_COLUMN_DEFS: ColDef<HvDbBomRow>[] = [
     },
     { field: "currency", headerName: "Valuta", flex: 1, minWidth: 90, filter: "agTextColumnFilter" },
 ];
-
-// Tree rows that have no direct purchase price get buildHvDb.ts's rolled-up (sum-of-children)
-// cost instead - marked "(st.)" and italic (see .hvr-tree-computed) so it doesn't look like a
-// real LN purchase price. When some direct child was left out of that sum (itself unpriced, or a
-// currency mismatch), the rollup is a lower bound rather than the full cost - marked "(st., min.)"
-// and amber (.hvr-tree-partial) so that distinction doesn't get lost in the italics.
-function treePriceFormatter(
-    params: ValueFormatterParams<DisplayTreeRow<HvDbBomTreeRow>, number | null>,
-): string {
-    if (params.value == null) {
-        return "";
-    }
-    const formatted = params.value.toLocaleString("it-IT", { maximumFractionDigits: 2 });
-    if (params.data?.isPartialCost) {
-        return `${formatted} (st., min.)`;
-    }
-    return params.data?.isComputedCost ? `${formatted} (st.)` : formatted;
-}
 
 // Tree counterpart to consolidatedPriceFormatter - also folds in treePriceFormatter's
 // rolled-up/partial markers, since this single column can show either a direct-or-rolled-up
@@ -170,17 +138,6 @@ const TREE_COLUMN_DEFS: ColDef<DisplayTreeRow<HvDbBomTreeRow>>[] = [
         },
     },
     {
-        field: "inflationAdjustedPrice",
-        headerName: "Prezzo corretto",
-        flex: 1,
-        minWidth: 130,
-        valueFormatter: treePriceFormatter,
-        cellClassRules: {
-            "hvr-tree-partial": (params) => params.data?.isPartialCost === true,
-            "hvr-tree-computed": (params) => params.data?.isComputedCost === true && !params.data?.isPartialCost,
-        },
-    },
-    {
         field: "presentValueNic",
         headerName: "Valore attuale (NIC, EUR)",
         flex: 1,
@@ -221,7 +178,6 @@ const FLAT_XLSX_COLUMNS: XlsxColumn<HvDbBomRow>[] = [
         value: (row) => (row.estimatedCostDate ? row.estimatedCostDate.slice(0, 10) : null),
         isEstimate: (row) => row.estimatedUnitPrice !== null,
     },
-    { header: "Prezzo corretto", width: 14, numFmt: "#,##0.00", value: (row) => row.inflationAdjustedPrice },
     { header: "Valore attuale (NIC, EUR)", width: 18, numFmt: "#,##0.00", value: (row) => row.presentValueNic },
     { header: "Valore attuale (PPI, EUR)", width: 18, numFmt: "#,##0.00", value: (row) => row.presentValuePpi },
     { header: "Valuta", width: 10, value: (row) => row.currency ?? row.estimatedCurrency },
@@ -260,13 +216,6 @@ const TREE_XLSX_COLUMNS: XlsxColumn<HvDbBomTreeRow>[] = [
         value: (row) => (row.estimatedCostDate ? row.estimatedCostDate.slice(0, 10) : null),
         isEstimate: (row) => row.estimatedUnitPrice !== null,
     },
-    {
-        header: "Prezzo corretto",
-        width: 14,
-        numFmt: "#,##0.00",
-        value: (row) => row.inflationAdjustedPrice,
-        isEstimate: (row) => row.isComputedCost,
-    },
     { header: "Valore attuale (NIC, EUR)", width: 18, numFmt: "#,##0.00", value: (row) => row.presentValueNic },
     { header: "Valore attuale (PPI, EUR)", width: 18, numFmt: "#,##0.00", value: (row) => row.presentValuePpi },
     { header: "Stimato", width: 9, value: (row) => (row.isComputedCost ? "Sì" : "No") },
@@ -288,13 +237,6 @@ const VIEW_OPTIONS: { value: HvBomView; label: string }[] = [
     { value: "tree", label: "Albero" },
 ];
 
-const INFLATION_OPTIONS: { value: InflationMethod; label: string }[] = [
-    { value: "none", label: "Nessuna correzione" },
-    { value: "istat-nic", label: "ISTAT NIC (prezzi al consumo)" },
-    { value: "istat-ppi-metal", label: "ISTAT PPI metalmeccanico" },
-    { value: "fixed-rate", label: "Tasso fisso annuo" },
-];
-
 interface BomSummary {
     totalRows: number;
     // No price at all - neither a real purchase nor LN's estimated/standard cost fallback.
@@ -306,8 +248,8 @@ interface BomSummary {
     presentValuePpiTotal: number;
 }
 
-// Only meaningful over the flat (leaf-only) view - summing quantity*price across a tree would
-// double-count every assembly alongside its own children.
+// Only meaningful over leaves - summing quantity*price across every tree row would double-count
+// every assembly alongside its own children.
 function summarize(rows: HvDbBomRow[]): BomSummary {
     let presentValueNicTotal = 0;
     let presentValuePpiTotal = 0;
@@ -331,6 +273,72 @@ function summarize(rows: HvDbBomRow[]): BomSummary {
     };
 }
 
+// Tree rows come back in each project's own pre-order (backend/interface/hv_db.ts's
+// getTreeRange, ordered by project then seq) - a row is a leaf when the very next row isn't one
+// level deeper, i.e. the explosion didn't keep descending from it. Same check backend/scripts/
+// buildHvDb.ts's leavesOf uses to derive the flat tables from this same tree in the first place.
+function isLeafTreeRow(rows: HvDbBomTreeRow[], index: number): boolean {
+    return index === rows.length - 1 || rows[index + 1]!.level <= rows[index]!.level;
+}
+
+function leavesOfTree(rows: HvDbBomTreeRow[]): HvDbBomTreeRow[] {
+    return rows.filter((_row, index) => isLeafTreeRow(rows, index));
+}
+
+// Tree counterpart to summarize() - sums only the tree's leaves (via leavesOfTree), which is
+// exactly how the flat tables were derived from this same tree to begin with, so this always
+// agrees with summarize(flatRows) for the same range/source rather than double- or under-counting.
+function summarizeTreeLeaves(rows: HvDbBomTreeRow[]): BomSummary {
+    const leaves = leavesOfTree(rows);
+    let presentValueNicTotal = 0;
+    let presentValuePpiTotal = 0;
+    for (const row of leaves) {
+        const hasPrice = row.unitPrice !== null || row.estimatedUnitPrice !== null;
+        if (!hasPrice) {
+            continue;
+        }
+        if (row.presentValueNic !== null) {
+            presentValueNicTotal += row.presentValueNic * row.totalQuantity;
+        }
+        if (row.presentValuePpi !== null) {
+            presentValuePpiTotal += row.presentValuePpi * row.totalQuantity;
+        }
+    }
+    return {
+        totalRows: leaves.length,
+        rowsWithoutCost: leaves.filter((row) => row.unitPrice === null && row.estimatedUnitPrice === null).length,
+        presentValueNicTotal,
+        presentValuePpiTotal,
+    };
+}
+
+// Per-project breakdown for ProjectCostBarPane - same presentValueNic*quantity logic as
+// summarize(), just grouped by project instead of collapsed into one grand total.
+function totalsByProjectFlat(rows: HvDbBomRow[]): ProjectTotal[] {
+    const totals = new Map<string, number>();
+    for (const row of rows) {
+        const hasPrice = row.lastPurchaseUnitPrice !== null || row.estimatedUnitPrice !== null;
+        if (!hasPrice || row.presentValueNic === null) {
+            continue;
+        }
+        totals.set(row.project, (totals.get(row.project) ?? 0) + row.presentValueNic * row.quantity);
+    }
+    return [...totals.entries()].map(([project, total]) => ({ project, total })).sort((a, b) => a.project.localeCompare(b.project));
+}
+
+// Tree counterpart to totalsByProjectFlat - same leaves-only rule as summarizeTreeLeaves.
+function totalsByProjectTreeLeaves(rows: HvDbBomTreeRow[]): ProjectTotal[] {
+    const totals = new Map<string, number>();
+    for (const row of leavesOfTree(rows)) {
+        const hasPrice = row.unitPrice !== null || row.estimatedUnitPrice !== null;
+        if (!hasPrice || row.presentValueNic === null) {
+            continue;
+        }
+        totals.set(row.project, (totals.get(row.project) ?? 0) + row.presentValueNic * row.totalQuantity);
+    }
+    return [...totals.entries()].map(([project, total]) => ({ project, total })).sort((a, b) => a.project.localeCompare(b.project));
+}
+
 // What was actually fetched, captured at fetch time - decoupled from the live form controls so
 // an export triggered after fiddling with the slider/dropdowns (without re-clicking "Carica")
 // still describes the data that's actually on screen, not whatever the controls currently show.
@@ -338,21 +346,13 @@ interface LastFetch {
     range: [number, number];
     source: HvBomSource;
     view: HvBomView;
-    inflation: InflationMethod;
-    rate: number | undefined;
-}
-
-function formatInflationLabel(inflation: InflationMethod, rate: number | undefined): string {
-    const label = INFLATION_OPTIONS.find((option) => option.value === inflation)?.label ?? inflation;
-    return inflation === "fixed-rate" && rate !== undefined ? `${label} (${rate}%/anno)` : label;
 }
 
 function buildInfoLines(fetch: LastFetch, rowCount: number): string[] {
     return [
         `Fonte: ${fetch.source.toUpperCase()}   Vista: ${fetch.view === "tree" ? "Albero" : "Flat"}   ` +
             `Intervallo progetti: HV${fetch.range[0]} - HV${fetch.range[1]}`,
-        `Correzione inflazione: ${formatInflationLabel(fetch.inflation, fetch.rate)}   ` +
-            `Righe: ${rowCount.toLocaleString("it-IT")}   Esportato il: ${new Date().toLocaleString("it-IT")}`,
+        `Righe: ${rowCount.toLocaleString("it-IT")}   Esportato il: ${new Date().toLocaleString("it-IT")}`,
     ];
 }
 
@@ -405,8 +405,6 @@ export function HvRangeView() {
     const [range, setRange] = useState<[number, number] | null>(null);
     const [source, setSource] = useState<HvBomSource>("pdm");
     const [view, setView] = useState<HvBomView>("flat");
-    const [inflation, setInflation] = useState<InflationMethod>("none");
-    const [ratePercent, setRatePercent] = useState(3);
     const [flatRows, setFlatRows] = useState<HvDbBomRow[] | null>(null);
     const [treeRows, setTreeRows] = useState<HvDbBomTreeRow[] | null>(null);
     const [loading, setLoading] = useState(false);
@@ -428,26 +426,19 @@ export function HvRangeView() {
     );
     const treeGridContext = useMemo<TreeGridContext>(() => ({ onToggle: toggleCollapse }), [toggleCollapse]);
 
-    async function runLookup(
-        currentRange: [number, number],
-        currentSource: HvBomSource,
-        currentView: HvBomView,
-        currentInflation: InflationMethod,
-        currentRate: number,
-    ) {
+    async function runLookup(currentRange: [number, number], currentSource: HvBomSource, currentView: HvBomView) {
         setLoading(true);
         setError(null);
         setFlatRows(null);
         setTreeRows(null);
         resetCollapse();
-        const rate = currentInflation === "fixed-rate" ? currentRate : undefined;
         try {
             if (currentView === "tree") {
-                setTreeRows(await getHvDbBomTree(currentRange[0], currentRange[1], currentSource, currentInflation, rate));
+                setTreeRows(await getHvDbBomTree(currentRange[0], currentRange[1], currentSource));
             } else {
-                setFlatRows(await getHvDbBom(currentRange[0], currentRange[1], currentSource, currentInflation, rate));
+                setFlatRows(await getHvDbBom(currentRange[0], currentRange[1], currentSource));
             }
-            setLastFetch({ range: currentRange, source: currentSource, view: currentView, inflation: currentInflation, rate });
+            setLastFetch({ range: currentRange, source: currentSource, view: currentView });
         } catch (err) {
             setError(err instanceof Error ? err.message : String(err));
         } finally {
@@ -463,7 +454,17 @@ export function HvRangeView() {
         return new Set(rows.map((row) => row.project)).size;
     }, [flatRows, treeRows]);
 
-    const summary = useMemo(() => (flatRows ? summarize(flatRows) : null), [flatRows]);
+    const summary = useMemo(() => {
+        if (flatRows) return summarize(flatRows);
+        if (treeRows) return summarizeTreeLeaves(treeRows);
+        return null;
+    }, [flatRows, treeRows]);
+
+    const projectTotals = useMemo(() => {
+        if (flatRows) return totalsByProjectFlat(flatRows);
+        if (treeRows) return totalsByProjectTreeLeaves(treeRows);
+        return [];
+    }, [flatRows, treeRows]);
 
     // Always export the full fetched array (flatRows/treeRows), never ag-grid's paginated page
     // or (for the tree) the collapse-filtered visibleTreeRows - "every single row" per the ask.
@@ -517,60 +518,21 @@ export function HvRangeView() {
                         <SourceToggle value={source} onChange={setSource} />
                         <ViewToggle value={view} onChange={setView} />
 
-                        <label className="hvr-inflation-field">
-                            Correzione inflazione
-                            <select value={inflation} onChange={(event) => setInflation(event.target.value as InflationMethod)}>
-                                {INFLATION_OPTIONS.map((option) => (
-                                    <option key={option.value} value={option.value}>
-                                        {option.label}
-                                    </option>
-                                ))}
-                            </select>
-                        </label>
-
-                        {inflation === "fixed-rate" && (
-                            <label className="hvr-inflation-field">
-                                Tasso %/anno
-                                <input
-                                    type="number"
-                                    step="0.1"
-                                    value={ratePercent}
-                                    onChange={(event) => setRatePercent(Number(event.target.value))}
-                                    className="hvr-rate-input"
-                                />
-                            </label>
-                        )}
-
-                        <button
-                            type="button"
-                            onClick={() => range && runLookup(range, source, view, inflation, ratePercent)}
-                            disabled={loading || !range}
-                        >
+                        <button type="button" onClick={() => range && runLookup(range, source, view)} disabled={loading || !range}>
                             {loading ? "Caricamento..." : "Carica"}
                         </button>
                     </div>
-                    {(inflation === "istat-nic" || inflation === "istat-ppi-metal") && (
-                        <p className="hvr-caption">
-                            Richiede i valori dell'indice ISTAT in config/inflationIndices.json - finché non sono
-                            popolati, "Prezzo corretto" resta vuoto.
-                        </p>
-                    )}
                 </div>
 
                 {error && <p className="hvr-error">Caricamento non riuscito: {error}</p>}
 
                 {loading && <ChartSpinner height={300} />}
 
-                {flatRows && summary && (
+                {summary && (
                     <>
-                        <div className="hv-tree-actions" style={{ justifyContent: "flex-end" }}>
-                            <button type="button" onClick={handleExportFlat} disabled={exporting}>
-                                {exporting ? "Esportazione..." : "Esporta .xlsx"}
-                            </button>
-                        </div>
                         <div className="hvr-summary">
                             <div className="hvr-stat">
-                                <span className="hvr-stat-label">Righe / progetti</span>
+                                <span className="hvr-stat-label">Righe (foglie) / progetti</span>
                                 <span className="hvr-stat-value">
                                     {summary.totalRows.toLocaleString("it-IT")} / {projectCount.toLocaleString("it-IT")}
                                 </span>
@@ -600,6 +562,17 @@ export function HvRangeView() {
                                     )
                                 </span>
                             </div>
+                        </div>
+                        <ProjectCostBarPane data={projectTotals} />
+                    </>
+                )}
+
+                {flatRows && (
+                    <>
+                        <div className="hv-tree-actions" style={{ justifyContent: "flex-end" }}>
+                            <button type="button" onClick={handleExportFlat} disabled={exporting}>
+                                {exporting ? "Esportazione..." : "Esporta .xlsx"}
+                            </button>
                         </div>
                         <div className="hvr-grid">
                             <AgGridReact<HvDbBomRow>

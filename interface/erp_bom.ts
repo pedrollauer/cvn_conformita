@@ -284,6 +284,283 @@ export async function getLastPurchaseBatch(erp: ErpSql, codes: string[]): Promis
     return result;
 }
 
+export interface QrCodeKey {
+    project: string;
+    code: string;
+}
+
+export interface QrCodeCost {
+    /** A real purchase price if this exact (project, code) pair was ever bought, LN's standing
+     * cost (tticpr007100) otherwise. */
+    unitPrice: number;
+    currency: string;
+    /** Purchase order date, or (when unitPrice came from the standing-cost fallback) LN's last
+     * cost-calculation date - null if that date itself was never set. */
+    date: string | null;
+    /** true when unitPrice is the standing-cost fallback rather than a real purchase - same
+     * meaning as every other "estimated" flag in this codebase. */
+    isEstimate: boolean;
+}
+
+// Per-project label items (confirmed live: "QRCODE####", one per top assembly/machine) are keyed
+// in LN by <project code, space-padded to this width> + the label's own code, e.g.
+// "HV09000  QRCODE5915" - the same per-project prefix convention ttipcs025100 already uses for a
+// project's own top assembly and sub-modules (see ProjectTopItem's rawMitm). This is NOT the
+// ITEM_CODE_LEADING_SPACES convention the rest of this file's batch lookups assume (a universal
+// 9-space BLANK prefix) - those can never find one of these codes no matter what's passed in,
+// since they always prepend 9 more spaces on top of whatever they're given. 9 happens to be the
+// same width as ITEM_CODE_LEADING_SPACES, but it's filled with the project code here, not blanks.
+const QR_CODE_PROJECT_FIELD_WIDTH = 9;
+const QR_CODE_CHUNK_SIZE = 1000;
+
+/**
+ * Real purchase price (ttdpur401100) first, LN's standing cost (tticpr007100) otherwise, for a
+ * batch of per-project label items - see QrCodeKey's comment for why these need their own lookup
+ * instead of getLastPurchaseBatch/getItemCostBatch. Unlike every other code this file looks up,
+ * the bare code alone isn't globally unique (the same "QRCODE####" suffix is only meaningful
+ * paired with the project that owns it), so the result is keyed by `${project}\u0000${code}`
+ * rather than by code alone - callers build/parse that key themselves (no exported helper, since
+ * it's only ever used right next to where the pair is already in hand).
+ */
+export async function getQrCodeCostsBatch(erp: ErpSql, items: QrCodeKey[]): Promise<Map<string, QrCodeCost>> {
+    const result = new Map<string, QrCodeCost>();
+    const uniqueByKey = new Map<string, QrCodeKey>();
+    for (const item of items) {
+        const project = item.project.trim();
+        const code = item.code.trim();
+        uniqueByKey.set(`${project}\u0000${code}`, { project, code });
+    }
+    const entries = [...uniqueByKey.entries()];
+    if (entries.length === 0) {
+        return result;
+    }
+
+    const rawItemByKey = new Map<string, string>();
+    for (const [key, item] of entries) {
+        rawItemByKey.set(item.project.padEnd(QR_CODE_PROJECT_FIELD_WIDTH, " ") + item.code, key);
+    }
+
+    for (let i = 0; i < entries.length; i += QR_CODE_CHUNK_SIZE) {
+        const chunk = entries.slice(i, i + QR_CODE_CHUNK_SIZE);
+        const params: Record<string, unknown> = {};
+        const placeholders = chunk.map(([, item], idx) => {
+            const paramKey = `q${idx}`;
+            params[paramKey] = item.project.padEnd(QR_CODE_PROJECT_FIELD_WIDTH, " ") + item.code;
+            return `@${paramKey}`;
+        });
+
+        const purchaseRows = await erp.query<LastPurchaseBatchRow>(
+            `WITH Ranked AS (
+                SELECT
+                    l.t_item AS rawItem,
+                    LTRIM(RTRIM(l.t_orno)) AS orderNumber,
+                    l.t_odat AS orderDate,
+                    l.t_qoor AS quantity,
+                    l.t_pric AS unitPrice,
+                    ROW_NUMBER() OVER (PARTITION BY l.t_item ORDER BY l.t_odat DESC) AS rn
+                FROM [erpdb].[dbo].[ttdpur401100] AS l
+                WHERE l.t_item IN (${placeholders.join(", ")})
+             )
+             SELECT r.rawItem, r.orderNumber, r.orderDate, r.quantity, r.unitPrice, h.t_ccur AS currency
+             FROM Ranked AS r
+             LEFT JOIN [erpdb].[dbo].[ttdpur400100] AS h ON h.t_orno = r.orderNumber
+             WHERE r.rn = 1`,
+            params,
+        );
+        for (const row of purchaseRows) {
+            const key = rawItemByKey.get(row.rawItem.trim());
+            if (!key) {
+                continue;
+            }
+            result.set(key, {
+                unitPrice: row.unitPrice,
+                currency: row.currency?.trim() ?? "",
+                date: row.orderDate.toISOString(),
+                isEstimate: false,
+            });
+        }
+    }
+
+    const stillUnpriced = entries.filter(([key]) => !result.has(key));
+    for (let i = 0; i < stillUnpriced.length; i += QR_CODE_CHUNK_SIZE) {
+        const chunk = stillUnpriced.slice(i, i + QR_CODE_CHUNK_SIZE);
+        const params: Record<string, unknown> = {};
+        const placeholders = chunk.map(([, item], idx) => {
+            const paramKey = `q${idx}`;
+            params[paramKey] = item.project.padEnd(QR_CODE_PROJECT_FIELD_WIDTH, " ") + item.code;
+            return `@${paramKey}`;
+        });
+
+        const costRows = await erp.query<ItemCostBatchRow>(
+            `SELECT
+                t_item AS rawItem,
+                t_ccur AS currency,
+                t_ecpr_1 AS estimatedCost,
+                t_acpr_1 AS actualCost,
+                t_ltcp AS lastCostCalc
+             FROM [erpdb].[dbo].[tticpr007100]
+             WHERE t_item IN (${placeholders.join(", ")})`,
+            params,
+        );
+        for (const row of costRows) {
+            const key = rawItemByKey.get(row.rawItem.trim());
+            if (!key) {
+                continue;
+            }
+            const unitPrice = row.actualCost > 0 ? row.actualCost : row.estimatedCost;
+            if (!(unitPrice > 0)) {
+                continue;
+            }
+            result.set(key, {
+                unitPrice,
+                currency: row.currency?.trim() ?? "",
+                date: row.lastCostCalc ? row.lastCostCalc.toISOString() : null,
+                isEstimate: true,
+            });
+        }
+    }
+
+    return result;
+}
+
+export interface CrossProjectCost {
+    unitPrice: number;
+    currency: string;
+    date: string | null;
+    isEstimate: boolean;
+    /** The exact t_item this match came from (e.g. "HW06784  215610007358") - kept for
+     * diagnostics/logging, since this is the one lookup in this file where the match genuinely
+     * came from a different item record than the bare code alone would suggest. */
+    matchedItem: string;
+}
+
+// Every t_item this file has ever seen, whatever fills its first 9 characters (blank padding,
+// see ITEM_CODE_LEADING_SPACES; a project code, see QrCodeKey/QR_CODE_PROJECT_FIELD_WIDTH; or,
+// confirmed live for "215610007358", a *different* project's code than the one a part is
+// actually used in - the same custom/project-tagged part re-quoted under several projects over
+// time), is really just <9 characters of prefix> + <the real code>, and LEN() on a fixed-width
+// CHAR column already strips SQL Server's own trailing padding - so SUBSTRING(t_item, 10, ...)
+// recovers the real code regardless of what's in that prefix. This is the fallback tier for
+// whatever's still unpriced after every exact-match tier above (blank-prefix, zero-pad, this
+// code's own project prefix) has already failed - picking the single most-recently-dated match
+// across every project that's ever purchased/costed anything with that same suffix, not just the
+// one this particular hv.db row happens to belong to. Only ever worth trying for a code specific
+// enough that an accidental suffix collision is implausible - callers are expected to pre-filter
+// to reasonably long, clearly-structured codes rather than running this over every short/generic
+// string in hv.db.
+const CROSS_PROJECT_FIELD_START = 10;
+const CROSS_PROJECT_CHUNK_SIZE = 500;
+
+/**
+ * The broadest fallback this file offers: for a batch of bare codes with no price under any
+ * narrower lookup, finds the most-recently-dated purchase (ttdpur401100) or, failing that, the
+ * most-recently-calculated standing cost (tticpr007100) among ALL item records ending in that
+ * code - regardless of which project's prefix precedes it. Confirmed live: "215610007358" has no
+ * price under its own project's prefix pattern in isolation from the rest of this file's tiers,
+ * but 40+ other projects have each purchased/costed the identical part under their own prefix -
+ * the same physical component is clearly being re-quoted project to project, so borrowing the
+ * most recent of those prices is far more useful than leaving the row blank. Keyed by the bare
+ * code (not project-scoped like getQrCodeCostsBatch) - this result is meant to apply to that code
+ * wherever it shows up in hv.db, not just the one project that happened to trigger the lookup.
+ */
+export async function getCrossProjectCostBatch(erp: ErpSql, codes: string[]): Promise<Map<string, CrossProjectCost>> {
+    const result = new Map<string, CrossProjectCost>();
+    const uniqueCodes = [...new Set(codes.map((code) => code.trim()))];
+    if (uniqueCodes.length === 0) {
+        return result;
+    }
+
+    for (let i = 0; i < uniqueCodes.length; i += CROSS_PROJECT_CHUNK_SIZE) {
+        const chunk = uniqueCodes.slice(i, i + CROSS_PROJECT_CHUNK_SIZE);
+        const params: Record<string, unknown> = {};
+        const placeholders = chunk.map((code, idx) => {
+            const key = `c${idx}`;
+            params[key] = code;
+            return `@${key}`;
+        });
+
+        const purchaseRows = await erp.query<LastPurchaseBatchRow & { suffixCode: string }>(
+            `WITH Ranked AS (
+                SELECT
+                    LTRIM(RTRIM(SUBSTRING(l.t_item, ${CROSS_PROJECT_FIELD_START}, LEN(l.t_item)))) AS suffixCode,
+                    l.t_item AS rawItem,
+                    LTRIM(RTRIM(l.t_orno)) AS orderNumber,
+                    l.t_odat AS orderDate,
+                    l.t_qoor AS quantity,
+                    l.t_pric AS unitPrice,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY LTRIM(RTRIM(SUBSTRING(l.t_item, ${CROSS_PROJECT_FIELD_START}, LEN(l.t_item))))
+                        ORDER BY l.t_odat DESC
+                    ) AS rn
+                FROM [erpdb].[dbo].[ttdpur401100] AS l
+                WHERE LTRIM(RTRIM(SUBSTRING(l.t_item, ${CROSS_PROJECT_FIELD_START}, LEN(l.t_item)))) IN (${placeholders.join(", ")})
+             )
+             SELECT r.suffixCode, r.rawItem, r.orderNumber, r.orderDate, r.quantity, r.unitPrice, h.t_ccur AS currency
+             FROM Ranked AS r
+             LEFT JOIN [erpdb].[dbo].[ttdpur400100] AS h ON h.t_orno = r.orderNumber
+             WHERE r.rn = 1`,
+            params,
+        );
+        for (const row of purchaseRows) {
+            result.set(row.suffixCode, {
+                unitPrice: row.unitPrice,
+                currency: row.currency?.trim() ?? "",
+                date: row.orderDate.toISOString(),
+                isEstimate: false,
+                matchedItem: row.rawItem.trim(),
+            });
+        }
+    }
+
+    const stillUnpriced = uniqueCodes.filter((code) => !result.has(code));
+    for (let i = 0; i < stillUnpriced.length; i += CROSS_PROJECT_CHUNK_SIZE) {
+        const chunk = stillUnpriced.slice(i, i + CROSS_PROJECT_CHUNK_SIZE);
+        const params: Record<string, unknown> = {};
+        const placeholders = chunk.map((code, idx) => {
+            const key = `c${idx}`;
+            params[key] = code;
+            return `@${key}`;
+        });
+
+        const costRows = await erp.query<ItemCostBatchRow & { suffixCode: string }>(
+            `WITH Ranked AS (
+                SELECT
+                    LTRIM(RTRIM(SUBSTRING(t_item, ${CROSS_PROJECT_FIELD_START}, LEN(t_item)))) AS suffixCode,
+                    t_item AS rawItem,
+                    t_ccur AS currency,
+                    t_ecpr_1 AS estimatedCost,
+                    t_acpr_1 AS actualCost,
+                    t_ltcp AS lastCostCalc,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY LTRIM(RTRIM(SUBSTRING(t_item, ${CROSS_PROJECT_FIELD_START}, LEN(t_item))))
+                        ORDER BY t_ltcp DESC
+                    ) AS rn
+                FROM [erpdb].[dbo].[tticpr007100]
+                WHERE LTRIM(RTRIM(SUBSTRING(t_item, ${CROSS_PROJECT_FIELD_START}, LEN(t_item)))) IN (${placeholders.join(", ")})
+                  AND (t_ecpr_1 > 0 OR t_acpr_1 > 0)
+             )
+             SELECT suffixCode, rawItem, currency, estimatedCost, actualCost, lastCostCalc
+             FROM Ranked WHERE rn = 1`,
+            params,
+        );
+        for (const row of costRows) {
+            const unitPrice = row.actualCost > 0 ? row.actualCost : row.estimatedCost;
+            if (!(unitPrice > 0)) {
+                continue;
+            }
+            result.set(row.suffixCode, {
+                unitPrice,
+                currency: row.currency?.trim() ?? "",
+                date: row.lastCostCalc ? row.lastCostCalc.toISOString() : null,
+                isEstimate: true,
+                matchedItem: row.rawItem.trim(),
+            });
+        }
+    }
+
+    return result;
+}
+
 interface LnBomRow {
     code: string;
     quantity: number;

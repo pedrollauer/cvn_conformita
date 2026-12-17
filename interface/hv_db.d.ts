@@ -151,6 +151,36 @@ export declare class HvDb {
     getNullPriceCodes(table: HvSourceTable): string[];
     /** Tree counterpart to getNullPriceCodes. */
     getNullPriceCodesTree(table: HvTreeTable): string[];
+    /** (project, code) pairs for every row in a flat table matching `codeLikePattern` with no
+     * price at all - for code families like "QRCODE%" whose price is project-specific (see
+     * interface/erp_bom.ts's getQrCodeCostsBatch), unlike every other code this codebase looks up
+     * where the bare code alone is enough. */
+    getNullPriceProjectCodesByPattern(table: HvSourceTable, codeLikePattern: string): {
+        project: string;
+        code: string;
+    }[];
+    /** Tree counterpart to getNullPriceProjectCodesByPattern. */
+    getNullPriceProjectCodesByPatternTree(table: HvTreeTable, codeLikePattern: string): {
+        project: string;
+        code: string;
+    }[];
+    /** Patches last_purchase_unit_price/currency/last_purchase_date (or, when `isEstimate` is set
+     * per-entry, estimated_unit_price/estimated_currency/estimated_cost_date instead) for every
+     * row in a flat table matching one of `updates`' (project, code) pairs - the project-aware
+     * counterpart to patchNullPrices, for code families (QRCODE%) where the same bare code isn't
+     * safe to patch across every project it appears in. `updates` is keyed by
+     * `${project}\u0000${code}`. Returns how many rows actually changed. */
+    patchNullPricesForProjectCode(table: HvSourceTable, updates: Map<string, {
+        unitPrice: number;
+        currency: string | null;
+        date: string | null;
+        isEstimate: boolean;
+    }>): number;
+    /** Every distinct project in a tree table, in no particular order - lets a caller (e.g.
+     * scripts/reapplyTreeRollup.ts) process one project's rows at a time via getTreeRowsForProject
+     * instead of loading every project's tree into memory at once via getAllTreeRows, which for the
+     * full ~550-project, 1-3M+ row PDM_TREE/LN_TREE tables can exhaust Node's default heap. */
+    getDistinctProjectsTree(table: HvTreeTable): string[];
     /** Every project in `table` with at least one unpriced node - scripts/patchLastPurchasePrices.ts
      * re-reads each one's full tree, patches any node whose code now resolves, re-runs
      * rollUpTreeCosts over the whole project, and writes it back via replaceProjectsTree. Broader
@@ -199,6 +229,26 @@ export declare class HvDb {
         estimatedCurrency: string | null;
         estimatedCostDate: string | null;
     }>): number;
+    /** Count-only counterpart to deleteZeroQuantityRows, for a --dry-run preview that doesn't
+     * need to materialize every row (getAllRows on a multi-hundred-thousand-row table just to
+     * filter and discard almost all of it is needlessly heavy - confirmed live: the tree
+     * counterpart of that approach exhausted Node's default heap on LN_TREE's 3M+ rows). */
+    countZeroQuantityRows(table: HvSourceTable): number;
+    /** Tree counterpart to countZeroQuantityRows. */
+    countZeroQuantityTreeRows(table: HvTreeTable): number;
+    /** Deletes every row in a flat table whose quantity is exactly 0 - a leaf that's merged-and-
+     * summed to zero net usage across its project isn't really consumed, just noise left over
+     * from however LN/PDM's BOM explosion produced it. Returns the number of rows removed. */
+    deleteZeroQuantityRows(table: HvSourceTable): number;
+    /** Tree counterpart to deleteZeroQuantityRows - deletes every row whose total_quantity is 0,
+     * which (confirmed live) already covers an entire zero-usage subtree in one pass: total_
+     * quantity is own_quantity multiplied up every ancestor to the project root, so a 0 anywhere
+     * on that path forces every descendant's total_quantity to 0 too. A plain
+     * `WHERE own_quantity = 0` would delete only the top of such a subtree and orphan its real
+     * (non-zero own_quantity) children - they'd keep their rows but stop being any ancestor's
+     * direct child, silently dropping out of every rollup without ever being flagged - so this
+     * single-column condition is deliberate, not a simplification of a two-step check. */
+    deleteZeroQuantityTreeRows(table: HvTreeTable): number;
     close(): void;
 }
 //# sourceMappingURL=hv_db.d.ts.map

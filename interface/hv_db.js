@@ -241,6 +241,61 @@ class HvDb {
     getNullPriceCodesTree(table) {
         return this.db.prepare(`SELECT DISTINCT code FROM ${table} WHERE unit_price IS NULL`).all().map((row) => row.code);
     }
+    /** (project, code) pairs for every row in a flat table matching `codeLikePattern` with no
+     * price at all - for code families like "QRCODE%" whose price is project-specific (see
+     * interface/erp_bom.ts's getQrCodeCostsBatch), unlike every other code this codebase looks up
+     * where the bare code alone is enough. */
+    getNullPriceProjectCodesByPattern(table, codeLikePattern) {
+        return this.db
+            .prepare(`SELECT DISTINCT project, code FROM ${table}
+                 WHERE code LIKE ? AND last_purchase_unit_price IS NULL AND estimated_unit_price IS NULL`)
+            .all(codeLikePattern);
+    }
+    /** Tree counterpart to getNullPriceProjectCodesByPattern. */
+    getNullPriceProjectCodesByPatternTree(table, codeLikePattern) {
+        return this.db
+            .prepare(`SELECT DISTINCT project, code FROM ${table}
+                 WHERE code LIKE ? AND unit_price IS NULL AND estimated_unit_price IS NULL`)
+            .all(codeLikePattern);
+    }
+    /** Patches last_purchase_unit_price/currency/last_purchase_date (or, when `isEstimate` is set
+     * per-entry, estimated_unit_price/estimated_currency/estimated_cost_date instead) for every
+     * row in a flat table matching one of `updates`' (project, code) pairs - the project-aware
+     * counterpart to patchNullPrices, for code families (QRCODE%) where the same bare code isn't
+     * safe to patch across every project it appears in. `updates` is keyed by
+     * `${project}\u0000${code}`. Returns how many rows actually changed. */
+    patchNullPricesForProjectCode(table, updates) {
+        let changed = 0;
+        this.db.exec("BEGIN");
+        try {
+            const priceStmt = this.db.prepare(`UPDATE ${table} SET last_purchase_unit_price = ?, currency = ?, last_purchase_date = ?
+                 WHERE project = ? AND code = ? AND last_purchase_unit_price IS NULL`);
+            const estimateStmt = this.db.prepare(`UPDATE ${table} SET estimated_unit_price = ?, estimated_currency = ?, estimated_cost_date = ?
+                 WHERE project = ? AND code = ? AND estimated_unit_price IS NULL`);
+            for (const [key, update] of updates) {
+                const parts = key.split("\u0000");
+                const project = parts[0];
+                const code = parts[1];
+                const info = update.isEstimate
+                    ? estimateStmt.run(update.unitPrice, update.currency, update.date, project, code)
+                    : priceStmt.run(update.unitPrice, update.currency, update.date, project, code);
+                changed += Number(info.changes);
+            }
+            this.db.exec("COMMIT");
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+        return changed;
+    }
+    /** Every distinct project in a tree table, in no particular order - lets a caller (e.g.
+     * scripts/reapplyTreeRollup.ts) process one project's rows at a time via getTreeRowsForProject
+     * instead of loading every project's tree into memory at once via getAllTreeRows, which for the
+     * full ~550-project, 1-3M+ row PDM_TREE/LN_TREE tables can exhaust Node's default heap. */
+    getDistinctProjectsTree(table) {
+        return this.db.prepare(`SELECT DISTINCT project FROM ${table}`).all().map((row) => row.project);
+    }
     /** Every project in `table` with at least one unpriced node - scripts/patchLastPurchasePrices.ts
      * re-reads each one's full tree, patches any node whose code now resolves, re-runs
      * rollUpTreeCosts over the whole project, and writes it back via replaceProjectsTree. Broader
@@ -364,6 +419,37 @@ class HvDb {
             throw err;
         }
         return changed;
+    }
+    /** Count-only counterpart to deleteZeroQuantityRows, for a --dry-run preview that doesn't
+     * need to materialize every row (getAllRows on a multi-hundred-thousand-row table just to
+     * filter and discard almost all of it is needlessly heavy - confirmed live: the tree
+     * counterpart of that approach exhausted Node's default heap on LN_TREE's 3M+ rows). */
+    countZeroQuantityRows(table) {
+        return this.db.prepare(`SELECT COUNT(*) AS c FROM ${table} WHERE quantity = 0`).get().c;
+    }
+    /** Tree counterpart to countZeroQuantityRows. */
+    countZeroQuantityTreeRows(table) {
+        return this.db.prepare(`SELECT COUNT(*) AS c FROM ${table} WHERE total_quantity = 0`).get()
+            .c;
+    }
+    /** Deletes every row in a flat table whose quantity is exactly 0 - a leaf that's merged-and-
+     * summed to zero net usage across its project isn't really consumed, just noise left over
+     * from however LN/PDM's BOM explosion produced it. Returns the number of rows removed. */
+    deleteZeroQuantityRows(table) {
+        const info = this.db.prepare(`DELETE FROM ${table} WHERE quantity = 0`).run();
+        return Number(info.changes);
+    }
+    /** Tree counterpart to deleteZeroQuantityRows - deletes every row whose total_quantity is 0,
+     * which (confirmed live) already covers an entire zero-usage subtree in one pass: total_
+     * quantity is own_quantity multiplied up every ancestor to the project root, so a 0 anywhere
+     * on that path forces every descendant's total_quantity to 0 too. A plain
+     * `WHERE own_quantity = 0` would delete only the top of such a subtree and orphan its real
+     * (non-zero own_quantity) children - they'd keep their rows but stop being any ancestor's
+     * direct child, silently dropping out of every rollup without ever being flagged - so this
+     * single-column condition is deliberate, not a simplification of a two-step check. */
+    deleteZeroQuantityTreeRows(table) {
+        const info = this.db.prepare(`DELETE FROM ${table} WHERE total_quantity = 0`).run();
+        return Number(info.changes);
     }
     close() {
         this.db.close();

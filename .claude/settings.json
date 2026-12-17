@@ -1,0 +1,38 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__blender__look",
+      "PowerShell(Get-ChildItem *)",
+      "PowerShell(npx tsc --noEmit *)",
+      "PowerShell(Get-Process *)",
+      "PowerShell(Get-CimInstance *)",
+      "PowerShell(Test-Path *)",
+      "PowerShell(Get-Content *)",
+      "PowerShell(Start-Sleep *)",
+      "PowerShell(git status *)",
+      "PowerShell(Get-Item *)",
+      "mcp__blender__get_scene_info",
+      "PowerShell(git log *)",
+      "PowerShell(git diff *)",
+      "PowerShell(Get-NetTCPConnection *)",
+      "mcp__blender__get_addon_status",
+      "PowerShell(git show *)",
+      "PowerShell(netstat *)",
+      "PowerShell(where.exe *)",
+      "PowerShell(Get-Command *)",
+      "mcp__ccd_connectors__session_connectors_status",
+      "PowerShell(npm run build)",
+      "PowerShell(npm run build *)",
+      "PowerShell(npm run build:frontend)",
+      "PowerShell(npm run build:frontend *)",
+      "PowerShell(npm run build:all)",
+      "PowerShell(npm run build:all *)",
+      "PowerShell(cd frontend; npm run build)",
+      "PowerShell(cd frontend; npm run build *)",
+      "PowerShell(dotnet build PdmThumbnailService.csproj)",
+      "PowerShell(dotnet build PdmThumbnailService.csproj *)",
+      "PowerShell(cd service; dotnet build PdmThumbnailService.csproj)",
+      "PowerShell(cd service; dotnet build PdmThumbnailService.csproj *)"
+    ]
+  }
+}

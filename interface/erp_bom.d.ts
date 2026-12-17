@@ -77,6 +77,55 @@ export declare function getLastPurchase(erp: ErpSql, code: string): Promise<Last
  * variant) are simply absent from the result map.
  */
 export declare function getLastPurchaseBatch(erp: ErpSql, codes: string[]): Promise<Map<string, LastPurchase>>;
+export interface QrCodeKey {
+    project: string;
+    code: string;
+}
+export interface QrCodeCost {
+    /** A real purchase price if this exact (project, code) pair was ever bought, LN's standing
+     * cost (tticpr007100) otherwise. */
+    unitPrice: number;
+    currency: string;
+    /** Purchase order date, or (when unitPrice came from the standing-cost fallback) LN's last
+     * cost-calculation date - null if that date itself was never set. */
+    date: string | null;
+    /** true when unitPrice is the standing-cost fallback rather than a real purchase - same
+     * meaning as every other "estimated" flag in this codebase. */
+    isEstimate: boolean;
+}
+/**
+ * Real purchase price (ttdpur401100) first, LN's standing cost (tticpr007100) otherwise, for a
+ * batch of per-project label items - see QrCodeKey's comment for why these need their own lookup
+ * instead of getLastPurchaseBatch/getItemCostBatch. Unlike every other code this file looks up,
+ * the bare code alone isn't globally unique (the same "QRCODE####" suffix is only meaningful
+ * paired with the project that owns it), so the result is keyed by `${project}\u0000${code}`
+ * rather than by code alone - callers build/parse that key themselves (no exported helper, since
+ * it's only ever used right next to where the pair is already in hand).
+ */
+export declare function getQrCodeCostsBatch(erp: ErpSql, items: QrCodeKey[]): Promise<Map<string, QrCodeCost>>;
+export interface CrossProjectCost {
+    unitPrice: number;
+    currency: string;
+    date: string | null;
+    isEstimate: boolean;
+    /** The exact t_item this match came from (e.g. "HW06784  215610007358") - kept for
+     * diagnostics/logging, since this is the one lookup in this file where the match genuinely
+     * came from a different item record than the bare code alone would suggest. */
+    matchedItem: string;
+}
+/**
+ * The broadest fallback this file offers: for a batch of bare codes with no price under any
+ * narrower lookup, finds the most-recently-dated purchase (ttdpur401100) or, failing that, the
+ * most-recently-calculated standing cost (tticpr007100) among ALL item records ending in that
+ * code - regardless of which project's prefix precedes it. Confirmed live: "215610007358" has no
+ * price under its own project's prefix pattern in isolation from the rest of this file's tiers,
+ * but 40+ other projects have each purchased/costed the identical part under their own prefix -
+ * the same physical component is clearly being re-quoted project to project, so borrowing the
+ * most recent of those prices is far more useful than leaving the row blank. Keyed by the bare
+ * code (not project-scoped like getQrCodeCostsBatch) - this result is meant to apply to that code
+ * wherever it shows up in hv.db, not just the one project that happened to trigger the lookup.
+ */
+export declare function getCrossProjectCostBatch(erp: ErpSql, codes: string[]): Promise<Map<string, CrossProjectCost>>;
 export interface ProjectTopItem {
     /** The real item code alone, e.g. "3815806630" - what PDM's own BOM file is keyed by. */
     code: string;

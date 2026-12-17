@@ -6,6 +6,9 @@ export interface TreeCostNode {
     lastPurchaseDate: string | null;
     isComputedCost: boolean;
     isPartialCost: boolean;
+    estimatedUnitPrice: number | null;
+    estimatedCurrency: string | null;
+    estimatedCostDate: string | null;
 }
 /**
  * Fills in a unit price (and currency/date) for every node that has children but no direct
@@ -17,20 +20,50 @@ export interface TreeCostNode {
  * already has a direct price keeps it untouched - some sub-assemblies really are also bought as
  * a complete unit sometimes - only a childless-of-price, children-ful node gets a rolled-up one.
  *
- * Sums whatever direct children DO have a price, skipping ones that don't (or that disagree on
- * currency with the rest) rather than refusing to roll up at all - a node with 21 children where
- * 17 are priced still gets a real (if partial) cost instead of staying blank forever just because
- * a handful of its siblings have never been purchased. `isPartialCost` is set whenever at least
- * one direct child was excluded this way, so a caller can still tell "real total" apart from
- * "lower bound, some components missing" - this was a plain boolean guard (sum only if *every*
- * child resolved) until it turned out to cascade: a project's own top-level code inherits its
- * single child's nullness, which inherits its own children's, so one unpriced leaf anywhere on
- * the leftmost spine of a tree was enough to leave the whole project's root blank.
+ * Sums whatever direct children DO have a usable price (real purchase first, LN's standing-cost
+ * estimate otherwise - see effectivePrice), converting each one to EUR first (interface/
+ * presentValue.ts's convertToEur - a 1:1 no-op for EUR, a fixed legacy rate for currencies like
+ * ITL, a live ECB rate for anything else `eurRates` has one for) rather than requiring every
+ * sibling to already share one currency string. Confirmed live: plenty of nodes have siblings
+ * priced in both EUR and ITL (old components never repriced since the changeover), and summing
+ * raw native-currency numbers has no sound way to combine those - converting first instead of
+ * comparing currency strings is what actually lets both sides of that split count, rather than
+ * one arbitrarily "winning" as the sum's currency and the other being discarded every time it
+ * differs. Only a child whose price is in neither EUR nor a currency `eurRates` covers (or that
+ * has no price at all, real or estimated) gets skipped - the same "can't produce a number" case
+ * frontend/src/pages/HvRangeView.tsx's own present-value columns already show as blank.
+ *
+ * Skips only a child that's truly unresolvable (no price at all, or an unconvertible currency)
+ * rather than refusing to roll up at all - a node with 21 children where 17 resolve still gets a
+ * real (if partial) cost instead of staying blank forever just because a handful of its siblings
+ * can't be priced. `isPartialCost` is set whenever at least one direct child was excluded this
+ * way, so a caller can still tell "real total" apart from "lower bound, some components missing
+ * entirely" - this was a plain boolean guard (sum only if *every* child resolved) until it turned
+ * out to cascade: a project's own top-level code inherits its single child's nullness, which
+ * inherits its own children's, so one unresolvable leaf anywhere on the leftmost spine of a tree
+ * was enough to leave the whole project's root blank.
+ *
+ * Folding in the estimated-cost fallback and converting-rather-than-matching currencies (rather
+ * than leaving the estimate leaf-only and requiring an exact currency match, as the original
+ * version of this function did) were both deliberate reversals, not oversights being restored -
+ * the original design intentionally kept a generic non-purchase estimate out of any computed
+ * parent total, and intentionally left currency conversion for later (once, at the very end, per
+ * node) rather than during the sum itself. In practice both meant the same failure mode: a
+ * project whose own top-level rollup touched even one estimate-only or off-currency leaf (common -
+ * cheap standard hardware is rarely bought on its own PO line, and old components can still carry
+ * a pre-euro ITL price) lost that leaf's value entirely at every ancestor above it, while the
+ * flat/leaf-level view - which prices and EUR-converts each leaf independently before ever summing
+ * anything - counted it fine. The two views ended up answering the same "what's this project
+ * worth" question with numbers that could differ by tens of thousands of EUR depending only on
+ * where in the tree you summed from.
  *
  * Shared by scripts/buildHvDb.ts (first build), scripts/patchLastPurchasePrices.ts (re-running
  * rollup after patching a project's leaf prices in place), and scripts/reapplyTreeRollup.ts
  * (re-running it across already-built data after this rule itself changed) so all three apply
- * the exact same logic rather than copies drifting apart.
+ * the exact same logic rather than copies drifting apart. `eurRates` defaults to `{}` - that's
+ * enough to resolve every EUR/ITL child (the only currencies seen in this data so far) with no
+ * network call at all; a caller with a live rate table (e.g. a fresh scripts/buildHvDb.ts run)
+ * can pass one to also resolve any other currency instead of leaving it partial.
  */
-export declare function rollUpTreeCosts<T extends TreeCostNode>(nodes: T[]): void;
+export declare function rollUpTreeCosts<T extends TreeCostNode>(nodes: T[], eurRates?: Record<string, number>): void;
 //# sourceMappingURL=hvTreeRollup.d.ts.map

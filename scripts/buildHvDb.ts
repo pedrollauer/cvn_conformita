@@ -6,7 +6,10 @@ import {
     getLastPurchaseBatch,
     getLnBomTree,
     getProjectTopItems,
+    getQrCodeCostsBatch,
     listKnownProjectCodes,
+    type QrCodeCost,
+    type QrCodeKey,
 } from "../interface/erp_bom";
 import { getPdmBomDetailed, getPdmBomTree } from "../interface/pdmBomCli";
 import { rollUpTreeCosts } from "../interface/hvTreeRollup";
@@ -21,6 +24,26 @@ import { computePresentValues, fetchEurRates } from "../interface/presentValue";
 // their results by this same stripped/canonical form regardless of which variant matched.
 function stripLeadingZero(code: string): string {
     return code.length > 1 && code.startsWith("0") ? code.slice(1) : code;
+}
+
+// LN's own item codes (ttdpur401100/tticpr007100's t_item) are 10 digits wide once the fixed
+// 9-space storage prefix is stripped off - but PDM/LN's BOM lines can still hand back a shorter,
+// un-padded form for the same part (confirmed live: PDM/the BOM explosion returns "150080038"
+// for a component LN actually stores as "0150080038"). stripLeadingZero alone never catches this
+// - it only ever *removes* a leading zero a code already has, never *adds* one back - so a code
+// that's missing one was never looked up under the form LN would actually match, and silently
+// came back with no price at all. Padding purely-numeric codes under 10 digits up to that width
+// is the missing other half of the normalization; a code that's already 10+ digits or has
+// non-digit characters (an assembly/internal code, not an LN item number) is left alone.
+function zeroPadVariant(code: string): string | null {
+    return /^\d+$/.test(code) && code.length < 10 ? code.padStart(10, "0") : null;
+}
+
+// Per-project label items (confirmed live: "QRCODE####", one per top assembly/machine) are keyed
+// in LN by (project, code), not by a globally-unique bare code like everything else this file
+// looks up - see interface/erp_bom.ts's getQrCodeCostsBatch for why these need their own lookup.
+function qrKey(item: QrCodeKey): string {
+    return `${item.project}\u0000${item.code}`;
 }
 
 interface BomLineRow {
@@ -206,13 +229,17 @@ export async function run(): Promise<void> {
         );
         console.log(`buildHvDb: ${treeNodeCount} tree row(s) (PDM + LN) across all projects`);
 
-        // Both leading-zero variants of every code seen anywhere (flat or tree) go into the
-        // batch lookups below - see stripLeadingZero's comment for why neither form alone is
-        // safe to assume covers every code family.
+        // Every leading-zero variant of every code seen anywhere (flat or tree) go into the
+        // batch lookups below - see stripLeadingZero's and zeroPadVariant's comments for why
+        // neither direction alone is safe to assume covers every code family.
         const allCodes = new Set<string>();
         function addCode(code: string): void {
             allCodes.add(code);
             allCodes.add(stripLeadingZero(code));
+            const padded = zeroPadVariant(code);
+            if (padded) {
+                allCodes.add(padded);
+            }
         }
         for (const line of pdmLines) addCode(line.code);
         for (const line of lnLines) addCode(line.code);
@@ -220,9 +247,28 @@ export async function run(): Promise<void> {
         for (const nodes of lnTreesByProject.values()) for (const node of nodes) addCode(node.code);
         console.log(`buildHvDb: ${allCodes.size} unique code variant(s) to enrich`);
 
+        // QR-code label items, collected separately (with their owning project, unlike allCodes
+        // above) since they need interface/erp_bom.ts's getQrCodeCostsBatch, not getLastPurchaseBatch.
+        const allQrItems = new Map<string, QrCodeKey>();
+        function addQrItem(project: string, code: string): void {
+            if (code.startsWith("QRCODE")) {
+                allQrItems.set(qrKey({ project, code }), { project, code });
+            }
+        }
+        for (const line of pdmLines) addQrItem(line.project, line.code);
+        for (const line of lnLines) addQrItem(line.project, line.code);
+        for (const [project, nodes] of pdmTreesByProject) for (const node of nodes) addQrItem(project, node.code);
+        for (const [project, nodes] of lnTreesByProject) for (const node of nodes) addQrItem(project, node.code);
+        console.log(`buildHvDb: ${allQrItems.size} unique (project, QR-code label) pair(s) to enrich`);
+
         console.log("buildHvDb: looking up last purchase price/currency (LN)...");
         const lastPurchaseByCode = await getLastPurchaseBatch(erp, [...allCodes]);
         console.log(`buildHvDb: found a last purchase for ${lastPurchaseByCode.size} code(s)`);
+
+        console.log("buildHvDb: looking up QR-code label prices (LN)...");
+        const qrResultsByKey: Map<string, QrCodeCost> =
+            allQrItems.size > 0 ? await getQrCodeCostsBatch(erp, [...allQrItems.values()]) : new Map();
+        console.log(`buildHvDb: found a price for ${qrResultsByKey.size} QR-code label(s)`);
 
         console.log("buildHvDb: looking up material/raw-material/weight (PDM)...");
         const attributesByCode = await pdmSql.getPartAttributesBatch([...allCodes]);
@@ -233,18 +279,20 @@ export async function run(): Promise<void> {
                 const normalized = stripLeadingZero(line.code);
                 const lastPurchase = lastPurchaseByCode.get(normalized);
                 const attributes = attributesByCode.get(normalized);
+                const qr = line.code.startsWith("QRCODE") ? qrResultsByKey.get(qrKey({ project: line.project, code: line.code })) : undefined;
                 return {
                     project: line.project,
                     code: line.code,
                     quantity: line.quantity,
-                    lastPurchaseUnitPrice: lastPurchase?.unitPrice ?? null,
-                    currency: lastPurchase?.currency ?? null,
-                    lastPurchaseDate: lastPurchase?.orderDate ?? null,
+                    lastPurchaseUnitPrice: qr && !qr.isEstimate ? qr.unitPrice : lastPurchase?.unitPrice ?? null,
+                    currency: qr && !qr.isEstimate ? qr.currency : lastPurchase?.currency ?? null,
+                    lastPurchaseDate: qr && !qr.isEstimate ? qr.date : lastPurchase?.orderDate ?? null,
                     // Filled in by the estimated-cost fallback pass below, once it's known which
-                    // rows are still unpriced after this - left null here, not computed yet.
-                    estimatedUnitPrice: null,
-                    estimatedCurrency: null,
-                    estimatedCostDate: null,
+                    // rows are still unpriced after this - left null here, not computed yet -
+                    // except a QR-code label whose only price IS that estimate, resolved already.
+                    estimatedUnitPrice: qr?.isEstimate ? qr.unitPrice : null,
+                    estimatedCurrency: qr?.isEstimate ? qr.currency : null,
+                    estimatedCostDate: qr?.isEstimate ? qr.date : null,
                     // Filled in by the present-value pass below, after the estimated-cost
                     // fallback (its own last-resort price source) has been resolved.
                     presentValueNic: null,
@@ -264,19 +312,20 @@ export async function run(): Promise<void> {
                     const normalized = stripLeadingZero(node.code);
                     const lastPurchase = lastPurchaseByCode.get(normalized);
                     const attributes = attributesByCode.get(normalized);
+                    const qr = node.code.startsWith("QRCODE") ? qrResultsByKey.get(qrKey({ project, code: node.code })) : undefined;
                     return {
                         level: node.level,
                         code: node.code,
                         ownQuantity: node.ownQuantity,
                         totalQuantity: node.totalQuantity,
-                        unitPrice: lastPurchase?.unitPrice ?? null,
-                        currency: lastPurchase?.currency ?? null,
-                        lastPurchaseDate: lastPurchase?.orderDate ?? null,
+                        unitPrice: qr && !qr.isEstimate ? qr.unitPrice : lastPurchase?.unitPrice ?? null,
+                        currency: qr && !qr.isEstimate ? qr.currency : lastPurchase?.currency ?? null,
+                        lastPurchaseDate: qr && !qr.isEstimate ? qr.date : lastPurchase?.orderDate ?? null,
                         isComputedCost: false,
                         isPartialCost: false,
-                        estimatedUnitPrice: null,
-                        estimatedCurrency: null,
-                        estimatedCostDate: null,
+                        estimatedUnitPrice: qr?.isEstimate ? qr.unitPrice : null,
+                        estimatedCurrency: qr?.isEstimate ? qr.currency : null,
+                        estimatedCostDate: qr?.isEstimate ? qr.date : null,
                         presentValueNic: null,
                         presentValuePpi: null,
                         rawMaterial: attributes?.rawMaterial ?? null,
