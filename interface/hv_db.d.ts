@@ -1,0 +1,204 @@
+export type HvSourceTable = "PDM" | "LN";
+export type HvTreeTable = "PDM_TREE" | "LN_TREE";
+export interface HvProjectRange {
+    min: number;
+    max: number;
+}
+export interface HvDbRow {
+    project: string;
+    code: string;
+    quantity: number;
+    /** LN - most recent purchase order line's unit price for this code, null if never purchased. */
+    lastPurchaseUnitPrice: number | null;
+    /** LN - currency of lastPurchaseUnitPrice. */
+    currency: string | null;
+    /** LN - when that purchase order line was placed (ISO 8601) - the reference date an
+     * inflation correction (see interface/inflationIndex.ts) adjusts lastPurchaseUnitPrice from. */
+    lastPurchaseDate: string | null;
+    /** LN - tticpr007100's standard/estimated cost (interface/erp_bom.ts's getItemCostBatch),
+     * populated only when lastPurchaseUnitPrice is null - a last-resort fallback for a code
+     * that's never actually been through a purchase order (common for cheap bulk-bought standard
+     * hardware) but still has a standing cost LN calculates. Deliberately kept in its own column
+     * rather than folded into lastPurchaseUnitPrice so a real recorded purchase is never confused
+     * with a generic standing estimate - callers that want "whatever price is available" use
+     * `lastPurchaseUnitPrice ?? estimatedUnitPrice` and mark the result accordingly. */
+    estimatedUnitPrice: number | null;
+    /** Currency of estimatedUnitPrice. */
+    estimatedCurrency: string | null;
+    /** ISO 8601 - LN's tticpr007100.t_ltcp, when that standing estimate was last (re)calculated.
+     * Can be years stale (confirmed live) - this is what lets the UI flag that, same spirit as
+     * lastPurchaseDate for a real purchase. Null when t_ltcp itself was unset. */
+    estimatedCostDate: string | null;
+    /** interface/presentValue.ts's computePresentValues - today's EUR-denominated equivalent of
+     * whatever price is available (lastPurchaseUnitPrice, falling back to estimatedUnitPrice),
+     * corrected for inflation under ISTAT's NIC (consumer prices) index. A non-EUR native price
+     * is converted using a live ECB rate (or a fixed legacy rate for currencies like ITL), not a
+     * historical one - only the inflation correction itself is date-sensitive. Null whenever
+     * computePresentValues' own null cases apply (no price/date, or an unconvertible currency). */
+    presentValueNic: number | null;
+    /** Same as presentValueNic, under ISTAT's PPI-metalmeccanico (producer prices, metal/
+     * machinery sector) index instead. */
+    presentValuePpi: number | null;
+    /** PDM - EPDM "ShapeAndMaterial" (raw stock shape + material). */
+    rawMaterial: string | null;
+    /** PDM - EPDM "Material" (material grade/type). */
+    material: string | null;
+    /** PDM - EPDM "TOTAL_WEIGHT", in kg. */
+    totalWeight: number | null;
+    /** PDM - the "BOM" layout's own DESCRIZIONE column for this code (RunDistinta2). */
+    description: string | null;
+}
+export interface HvDbTreeRow {
+    project: string;
+    seq: number;
+    level: number;
+    code: string;
+    /** Quantity of `code` needed per one unit of its immediate parent. */
+    ownQuantity: number;
+    /** Quantity of `code` needed across the whole project (ownQuantity multiplied up the chain). */
+    totalQuantity: number;
+    /** LN - a direct purchase price if this exact code was ever bought, OR, when null and this
+     * node has children, the rolled-up cost of one unit (sum of each direct child's own price *
+     * its ownQuantity, recursively) computed by scripts/buildHvDb.ts after the raw tree is
+     * gathered - see its rollUpTreeCosts. Still null if neither is available (an unpriced leaf,
+     * or a node with an unpriced child). */
+    unitPrice: number | null;
+    /** Currency of unitPrice. */
+    currency: string | null;
+    /** ISO 8601 - the purchase date unitPrice is as of, when unitPrice is a direct purchase price;
+     * the most recent contributing child's date when it's rolled up; null otherwise. */
+    lastPurchaseDate: string | null;
+    /** true when unitPrice came from rollUpTreeCosts (summing children) rather than a direct LN
+     * purchase of this exact code - lets the UI mark it as an estimate. */
+    isComputedCost: boolean;
+    /** true when isComputedCost is true AND at least one direct child was left out of that sum
+     * (itself unpriced, or a currency mismatch with its siblings) - so unitPrice is a lower bound,
+     * not this node's full cost. Always false when isComputedCost is false. */
+    isPartialCost: boolean;
+    /** Same last-resort fallback as HvDbRow's - tticpr007100's standard cost for this exact node's
+     * code, populated only when unitPrice (direct purchase or rollUpTreeCosts) is still null.
+     * Deliberately excluded from rollUpTreeCosts' own sums - a generic standing estimate for one
+     * component shouldn't get blended into a parent's real/rolled-up cost, only shown as this
+     * node's own fallback. */
+    estimatedUnitPrice: number | null;
+    estimatedCurrency: string | null;
+    /** Same meaning as HvDbRow's - when this node's own estimatedUnitPrice was last calculated. */
+    estimatedCostDate: string | null;
+    /** Same meaning as HvDbRow's presentValueNic, applied to this node's own effective price
+     * (unitPrice - direct purchase or rollUpTreeCosts - falling back to estimatedUnitPrice). */
+    presentValueNic: number | null;
+    /** Same meaning as HvDbRow's presentValuePpi. */
+    presentValuePpi: number | null;
+    rawMaterial: string | null;
+    material: string | null;
+    totalWeight: number | null;
+    description: string | null;
+}
+/**
+ * Owns C:\db\hv.db - the per-HV-project distinta snapshot built by scripts/buildHvDb.ts.
+ * PDM and LN are identically-shaped flat tables holding that project's merged leaf-level BOM
+ * from each respective source (code + quantity), enriched with attributes that always come from
+ * one fixed source regardless of which table the row sits in: lastPurchaseUnitPrice/currency/
+ * lastPurchaseDate always from LN (interface/erp_bom.ts's getLastPurchase), rawMaterial/material/
+ * totalWeight always from PDM's own EPDM data-card variables (interface/pdm_sql.ts's
+ * getPartAttributesBatch). PDM_TREE/LN_TREE are the same enrichment over the *un-flattened* tree
+ * (every BOM row, not just leaves) from each source, plus buildHvDb.ts's cost rollup for
+ * assembly-level rows that are never themselves purchased.
+ */
+export declare class HvDb {
+    private readonly db;
+    /** `readOnly` is for callers that only ever read (e.g. the API server) - it skips the
+     * CREATE TABLE statements (which need write access) since by the time anything reads this
+     * db, scripts/buildHvDb.ts has already created it, and opens with a busy timeout so a
+     * concurrent rebuild's write transaction doesn't surface as "database is locked". */
+    constructor(options?: {
+        readOnly?: boolean;
+    });
+    private addColumnIfMissing;
+    /** Replaces a table's entire contents in one transaction - this is a from-scratch rebuild on
+     * every run, not an incremental sync, so stale (project, code) rows from a project that no
+     * longer explodes to a given component don't linger. */
+    replaceAll(table: HvSourceTable, rows: HvDbRow[]): void;
+    /** Same as replaceAll, but scoped to just `projects` (deletes only their existing rows before
+     * re-inserting) instead of wiping the whole table - for a targeted re-run of one or a few
+     * projects (e.g. scripts/buildHvDb.ts's `--project` flag, after a one-off PDM/LN failure)
+     * without discarding every other already-good project's data and re-fetching the whole run. */
+    replaceProjects(table: HvSourceTable, projects: string[], rows: HvDbRow[]): void;
+    /** Same replace-the-whole-table-in-one-transaction approach as replaceAll, for PDM_TREE/LN_TREE. */
+    replaceAllTree(table: HvTreeTable, rows: HvDbTreeRow[]): void;
+    /** Tree counterpart to replaceProjects - scoped to `projects` instead of wiping PDM_TREE/LN_TREE
+     * entirely. */
+    replaceProjectsTree(table: HvTreeTable, projects: string[], rows: HvDbTreeRow[]): void;
+    /** Numeric span of known HV project numbers across both tables (e.g. {min: 8718, max: 9301})
+     * - sizes the HV-range page's slider. Every project code is "HV" + 5 digits + an optional
+     * letter suffix for a project variant (e.g. "HV08770A"), so the numeric part is always
+     * chars 3-7. */
+    getProjectRange(): HvProjectRange;
+    /** Every row from `table` whose project's numeric part falls inside [from, to] - lets the
+     * frontend pull a whole range of projects' BOMs in one query instead of one per project.
+     * This is the flat, merged view: buildHvDb.ts already summed each project's full BOM tree
+     * down to (project, code, quantity) before writing it here, so there's no hierarchy to
+     * preserve - ordered by project then code so a given project's rows stay together. */
+    getRange(table: HvSourceTable, from: number, to: number): HvDbRow[];
+    /** Same range filter as getRange, but against PDM_TREE/LN_TREE - every BOM row (not just
+     * leaves), ordered by (project, seq) so each project's own pre-order tree (and, within it,
+     * each of its top assemblies' own subtrees in turn) comes back intact; re-sorting by code
+     * like getRange does would destroy the hierarchy `level` depends on. */
+    getTreeRange(table: HvTreeTable, from: number, to: number): HvDbTreeRow[];
+    /** Distinct codes in `table` with no recorded purchase price at all - the set
+     * scripts/patchLastPurchasePrices.ts re-checks against a freshly-fixed LN lookup without
+     * re-running the whole build. */
+    getNullPriceCodes(table: HvSourceTable): string[];
+    /** Tree counterpart to getNullPriceCodes. */
+    getNullPriceCodesTree(table: HvTreeTable): string[];
+    /** Every project in `table` with at least one unpriced node - scripts/patchLastPurchasePrices.ts
+     * re-reads each one's full tree, patches any node whose code now resolves, re-runs
+     * rollUpTreeCosts over the whole project, and writes it back via replaceProjectsTree. Broader
+     * than strictly necessary (a project might have other already-resolved nulls that still won't
+     * resolve) but cheap to re-check since it's pure local recompute, no PDM/LN calls. */
+    getProjectsWithNullPriceTree(table: HvTreeTable): string[];
+    /** All of one project's tree rows, in their original pre-order (by seq) - unlike getTreeRange,
+     * matches on the exact project string rather than a numeric range, since a numeric range would
+     * also catch other lettered variants of the same project number (e.g. "HV08770A"/"HV08770C"). */
+    getTreeRowsForProject(table: HvTreeTable, project: string): HvDbTreeRow[];
+    /** Every row in a flat table, unfiltered - unlike getRange, not scoped to a project range.
+     * For scripts/patchPresentValues.ts's full-table backfill: present_value_nic/ppi are derived
+     * purely from each row's own already-stored price/currency/date, so no PDM/LN re-query is
+     * needed, just a read-compute-rewrite pass over everything via replaceAll. */
+    getAllRows(table: HvSourceTable): HvDbRow[];
+    /** Tree counterpart to getAllRows - every row in PDM_TREE/LN_TREE, ordered by (project, seq)
+     * to preserve each project's pre-order tree, same as getTreeRange. */
+    getAllTreeRows(table: HvTreeTable): HvDbTreeRow[];
+    /** Patches last_purchase_unit_price/currency/last_purchase_date in place for every row in a
+     * flat table whose code is a key of `updates` AND still has no price - everything else
+     * (quantity, description, material...) is left untouched. `updates` is keyed by the code
+     * exactly as stored (not the stripLeadingZero-normalized form getLastPurchaseBatch itself
+     * returns - the caller resolves that first, since the same normalized price can apply to
+     * several differently-padded stored codes). Returns how many rows actually changed. */
+    patchNullPrices(table: HvSourceTable, updates: Map<string, {
+        unitPrice: number;
+        currency: string | null;
+        lastPurchaseDate: string;
+    }>): number;
+    /** Distinct codes in a flat table with no price at all - neither a real purchase nor an
+     * already-patched estimated cost - the set scripts/patchLastPurchasePrices.ts re-checks
+     * against interface/erp_bom.ts's getItemCostBatch. Narrower than getNullPriceCodes (which
+     * would also include codes that already got an estimate from a previous run). */
+    getNullCostCodes(table: HvSourceTable): string[];
+    /** Tree counterpart to getNullCostCodes. */
+    getNullCostCodesTree(table: HvTreeTable): string[];
+    /** Patches estimated_unit_price/estimated_currency in place for every row whose code is a key
+     * of `updates` AND still has neither a real price nor an estimate - a plain code-keyed UPDATE
+     * across the whole table (unlike the tree price patch, this never needs a per-project
+     * rollUpTreeCosts re-run: rollUpTreeCosts deliberately never sums estimated costs, only real/
+     * rolled-up ones, so patching one node's estimate can't change any other node's value). Works
+     * identically for flat (HvSourceTable) and tree (HvTreeTable) tables since both share the same
+     * estimated_unit_price/estimated_currency column names. Returns how many rows changed. */
+    patchNullEstimates(table: HvSourceTable | HvTreeTable, updates: Map<string, {
+        estimatedUnitPrice: number;
+        estimatedCurrency: string | null;
+        estimatedCostDate: string | null;
+    }>): number;
+    close(): void;
+}
+//# sourceMappingURL=hv_db.d.ts.map

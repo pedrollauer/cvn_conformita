@@ -14,6 +14,9 @@ import type {
     HvBomLine,
     HvBomTreeLine,
     HvBomSource,
+    HvDbBomRow,
+    HvDbBomTreeRow,
+    InflationMethod,
 } from "./types";
 
 const API_BASE = "/api";
@@ -138,9 +141,13 @@ export function getDistintaConfigurations(code: string): Promise<string[]> {
     return request<string[]>(`/distinta/configurations?code=${encodeURIComponent(code)}`);
 }
 
+/** Every distinct HV project code known, for the HV page's searchable project picker. */
+export function getHvList(): Promise<string[]> {
+    return request<string[]>("/hv/list");
+}
+
 /** Flat BOM for an entire HV project's top assembly/assemblies (e.g. "HV09250"), from a single
- * source - the HV page's data source. `source: "ln"` currently 501s (backend/app.ts hasn't
- * implemented it yet). */
+ * source - the HV page's data source. */
 export function getHvBom(code: string, source: HvBomSource): Promise<HvBomLine[]> {
     return request<HvBomLine[]>(`/hv/bom?code=${encodeURIComponent(code)}&source=${source}&view=flat`);
 }
@@ -149,6 +156,45 @@ export function getHvBom(code: string, source: HvBomSource): Promise<HvBomLine[]
  * `level` - the HV page's tree-view toggle. */
 export function getHvBomTree(code: string, source: HvBomSource): Promise<HvBomTreeLine[]> {
     return request<HvBomTreeLine[]>(`/hv/bom?code=${encodeURIComponent(code)}&source=${source}&view=tree`);
+}
+
+/** Numeric span of HV project numbers in the precomputed C:\db\hv.db snapshot - sizes the
+ * HV-range page's slider. */
+export function getHvDbRange(): Promise<ProjectRange> {
+    return request<ProjectRange>("/hv/db/range");
+}
+
+/** Flat (leaf-only) BOM rows for every HV project whose number falls in [from, to], read from
+ * hv.db's precomputed snapshot (PDM or LN) rather than a live per-project PDM/LN query - the
+ * HV-range page's default view. `inflation`/`ratePercent` select the price correction applied
+ * server-side (inflationAdjustedPrice on each row) - omit `inflation` (or pass "none") to skip it. */
+export function getHvDbBom(
+    from: number,
+    to: number,
+    source: HvBomSource,
+    inflation?: InflationMethod,
+    ratePercent?: number,
+): Promise<HvDbBomRow[]> {
+    const inflationParam = inflation ? `&inflation=${inflation}` : "";
+    const rateParam = ratePercent !== undefined ? `&rate=${ratePercent}` : "";
+    return request<HvDbBomRow[]>(`/hv/db/bom?from=${from}&to=${to}&source=${source}${inflationParam}${rateParam}`);
+}
+
+/** Same as getHvDbBom but every BOM row (not just leaves) from hv.db's PDM_TREE/LN_TREE tables,
+ * in each project's own pre-order with each row's tree `level` - the HV-range page's tree-view
+ * toggle. unitPrice includes buildHvDb.ts's rolled-up assembly costs (isComputedCost marks those). */
+export function getHvDbBomTree(
+    from: number,
+    to: number,
+    source: HvBomSource,
+    inflation?: InflationMethod,
+    ratePercent?: number,
+): Promise<HvDbBomTreeRow[]> {
+    const inflationParam = inflation ? `&inflation=${inflation}` : "";
+    const rateParam = ratePercent !== undefined ? `&rate=${ratePercent}` : "";
+    return request<HvDbBomTreeRow[]>(
+        `/hv/db/bom?from=${from}&to=${to}&source=${source}&view=tree${inflationParam}${rateParam}`,
+    );
 }
 
 /** Full backlog (up to the last 1000 lines) of everything logged via console.log/console.error

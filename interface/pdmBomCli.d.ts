@@ -33,4 +33,26 @@ export declare function getPdmBomTree(code: string, configuration?: string): Pro
  * configuration names like "Default" - callers decide how to label/filter that.
  */
 export declare function getPdmConfigurations(code: string): Promise<string[]>;
+export interface PdmBomDetailLine {
+    code: string;
+    quantity: number;
+    description: string;
+    revision: string;
+    surfaceTreatment: string;
+    thermalTreatment: string;
+    materialCode: string;
+    /** Raw text, unit included (e.g. "0.943 mq", "220 mm") - mixes area/length/diameter depending
+     * on the part's shape, so left unparsed rather than forced into one numeric unit. */
+    rowDimension: string;
+    /** Parsed out of e.g. "24.155 Kg" - null if the column came back blank. */
+    totalWeight: number | null;
+    /** Parsed out of e.g. "135,7413" (comma decimal, Italian) - null if the column came back blank. */
+    cost: number | null;
+}
+/**
+ * Flat BOM for a single ERP item code, same as getPdmBom but pulling every column the "BOM"
+ * layout exposes instead of just code/quantity - see PdmBomDetailLine. Requires SOLIDWORKS + PDM,
+ * same as getPdmBom.
+ */
+export declare function getPdmBomDetailed(code: string, configuration?: string): Promise<PdmBomDetailLine[]>;
 //# sourceMappingURL=pdmBomCli.d.ts.map

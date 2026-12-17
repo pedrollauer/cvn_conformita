@@ -18,13 +18,15 @@
   "dependencies": {
     "compression": "^1.8.2",
     "express": "^5.3.0",
-    "mssql": "^12.7.10"
+    "mssql": "^12.7.10",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@types/compression": "^1.8.1",
     "@types/express": "^5.0.6",
     "@types/mssql": "^12.3.0",
     "@types/node": "^26.6.5",
+    "@types/pg": "^8.23.1",
     "eslint": "^10.13.0",
     "typescript": "^7.0.2"
   }

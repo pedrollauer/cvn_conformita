@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.getPdmBom = getPdmBom;
 exports.getPdmBomTree = getPdmBomTree;
 exports.getPdmConfigurations = getPdmConfigurations;
+exports.getPdmBomDetailed = getPdmBomDetailed;
 const node_child_process_1 = require("node:child_process");
 const node_path_1 = __importDefault(require("node:path"));
 const SERVICE_DIR = node_path_1.default.join(__dirname, "..", "service");
@@ -181,5 +182,98 @@ function parseBomOutput(output, code) {
         sums.set(rawCode, (sums.get(rawCode) ?? 0) + qty);
     }
     return [...sums].map(([bomCode, quantity]) => ({ code: bomCode, quantity }));
+}
+/**
+ * Runs `PdmThumbnailService.exe distinta2 <code> [configuration]` (service/Program.cs's
+ * RunDistinta2) and parses its pipe-delimited "BOM START"/"BOM END" output - see RunDistinta2's
+ * doc comment for the column layout this is tied to. Same code-level aggregation as
+ * parseBomOutput (a part can occur as a leaf under more than one branch; quantities from every
+ * occurrence are summed into one line), but descriptive fields are per-code invariants so the
+ * first occurrence's values are kept rather than merged.
+ */
+function parseDistinta2Output(output, code) {
+    const lines = extractBlockLines(output, "BOM START", "BOM END", `detailed BOM for ${code}`);
+    const byCode = new Map();
+    let sawFirstRow = false;
+    for (const line of lines) {
+        const parts = line.split("|");
+        if (parts.length < 10) {
+            continue;
+        }
+        const [rawCode, rawQty, description, revision, surfaceTreatment, thermalTreatment, materialCode, rowDimension, totalWeight, cost] = parts;
+        // Same defensive drop as parseBomOutput, in case a trivial (childless) assembly ends up
+        // listing itself as its own only/leaf row.
+        if (!sawFirstRow) {
+            sawFirstRow = true;
+            if (rawCode.toUpperCase() === code.toUpperCase()) {
+                continue;
+            }
+        }
+        const quantity = Number(rawQty);
+        if (Number.isNaN(quantity)) {
+            continue;
+        }
+        const existing = byCode.get(rawCode);
+        if (existing) {
+            existing.quantity += quantity;
+            continue;
+        }
+        byCode.set(rawCode, {
+            code: rawCode,
+            quantity,
+            description: description ?? "",
+            revision: revision ?? "",
+            surfaceTreatment: surfaceTreatment ?? "",
+            thermalTreatment: thermalTreatment ?? "",
+            materialCode: materialCode ?? "",
+            rowDimension: rowDimension ?? "",
+            totalWeight: parseWeightOrCost(totalWeight ?? ""),
+            cost: parseWeightOrCost(cost ?? ""),
+        });
+    }
+    return [...byCode.values()];
+}
+/** TOTAL_WEIGHT comes back period-decimal with a unit suffix ("24.155 Kg"); COST comes back
+ * comma-decimal, Italian-style ("135,7413") - plain parseFloat silently truncates the latter at
+ * its first comma (parseFloat("135,7413") === 135), so the comma is swapped for a period first. */
+function parseWeightOrCost(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+        return null;
+    }
+    const match = /-?\d+([.,]\d+)?/.exec(trimmed);
+    if (!match) {
+        return null;
+    }
+    return Number(match[0].replace(",", "."));
+}
+/**
+ * Flat BOM for a single ERP item code, same as getPdmBom but pulling every column the "BOM"
+ * layout exposes instead of just code/quantity - see PdmBomDetailLine. Requires SOLIDWORKS + PDM,
+ * same as getPdmBom.
+ */
+function getPdmBomDetailed(code, configuration) {
+    const exe = process.env.PDM_SERVICE_EXE ?? DEFAULT_EXE;
+    const args = configuration ? ["distinta2", code, configuration] : ["distinta2", code];
+    return new Promise((resolve, reject) => {
+        const child = (0, node_child_process_1.spawn)(exe, args, { cwd: SERVICE_DIR });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => (stdout += chunk));
+        child.stderr.on("data", (chunk) => (stderr += chunk));
+        child.on("error", reject);
+        child.on("close", (exitCode) => {
+            if (exitCode !== 0) {
+                reject(new Error(`PdmThumbnailService.exe distinta2 ${code} exited with code ${exitCode}: ${stderr || stdout}`));
+                return;
+            }
+            try {
+                resolve(parseDistinta2Output(stdout, code));
+            }
+            catch (err) {
+                reject(err);
+            }
+        });
+    });
 }
 //# sourceMappingURL=pdmBomCli.js.map

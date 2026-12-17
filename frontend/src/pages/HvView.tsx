@@ -1,9 +1,11 @@
-import { useCallback, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { AgGridReact } from "ag-grid-react";
-import { AllCommunityModule, ModuleRegistry, themeQuartz, type ColDef, type ICellRendererParams } from "ag-grid-community";
+import { AllCommunityModule, ModuleRegistry, themeQuartz, type ColDef } from "ag-grid-community";
 import { PageHeader } from "../components/PageHeader";
 import { ChartSpinner } from "../components/ChartSpinner";
-import { getHvBom, getHvBomTree } from "../api";
+import { TreeCodeCell, type TreeGridContext } from "../components/TreeCodeCell";
+import { useTreeCollapse, type DisplayTreeRow } from "../hooks/useTreeCollapse";
+import { getHvBom, getHvBomTree, getHvList } from "../api";
 import type { HvBomLine, HvBomTreeLine, HvBomSource, HvBomView } from "../types";
 import "./HvView.css";
 
@@ -20,58 +22,121 @@ const FLAT_COLUMN_DEFS: ColDef<HvBomLine>[] = [
     { field: "quantity", headerName: "Quantità", flex: 1, minWidth: 140, filter: "agNumberColumnFilter" },
 ];
 
-// Rows as displayed in the tree grid - the backend's HvBomTreeLine plus bookkeeping computed on
-// the frontend: `index` is this row's position in the full (uncollapsed) tree, used as a stable
-// collapse-state key since `code` alone can repeat at different tree positions; `hasChildren`/
-// `isCollapsed` drive whether and how the toggle arrow renders.
-interface DisplayTreeRow extends HvBomTreeLine {
-    index: number;
-    hasChildren: boolean;
-    isCollapsed: boolean;
-}
-
-interface TreeGridContext {
-    onToggle: (index: number) => void;
-}
-
 // Sorting/filtering a tree view would scatter children away from their parent row, so the tree
 // grid disables both - indentation + the expand/collapse arrow (see TreeCodeCell) are the only
 // things conveying the hierarchy, and that only makes sense in the original source order.
-const TREE_DEFAULT_COL_DEF: ColDef<DisplayTreeRow> = {
+const TREE_DEFAULT_COL_DEF: ColDef<DisplayTreeRow<HvBomTreeLine>> = {
     sortable: false,
     filter: false,
     resizable: true,
 };
 
-function TreeCodeCell(params: ICellRendererParams<DisplayTreeRow, string> & { context?: TreeGridContext }): ReactNode {
-    const data = params.data;
-    if (!data) {
-        return null;
-    }
-    return (
-        <span className="hv-tree-cell" style={{ paddingLeft: `${data.level * 1.15}rem` }}>
-            {data.hasChildren ? (
-                <button
-                    type="button"
-                    className="hv-tree-toggle"
-                    onClick={() => params.context?.onToggle(data.index)}
-                    aria-label={data.isCollapsed ? "Espandi" : "Comprimi"}
-                >
-                    {data.isCollapsed ? "▸" : "▾"}
-                </button>
-            ) : (
-                <span className="hv-tree-toggle-spacer" />
-            )}
-            <span>{data.code}</span>
-        </span>
-    );
-}
-
-const TREE_COLUMN_DEFS: ColDef<DisplayTreeRow>[] = [
+const TREE_COLUMN_DEFS: ColDef<DisplayTreeRow<HvBomTreeLine>>[] = [
     { field: "code", headerName: "Codice", flex: 2, minWidth: 260, cellRenderer: TreeCodeCell },
     { field: "ownQuantity", headerName: "Quantità (nel padre)", flex: 1, minWidth: 170 },
     { field: "totalQuantity", headerName: "Quantità totale", flex: 1, minWidth: 140 },
 ];
+
+const MAX_HV_OPTIONS_SHOWN = 200;
+
+// Text input + filtered dropdown over the full list of known HV project codes: typing narrows
+// the list to codes containing the typed text, and a click/Enter on an option fills the input
+// with it. Kept as a plain filtered <ul> rather than <datalist> since <datalist> can't be styled
+// consistently across browsers and doesn't expose keyboard-highlight state.
+function HvCodePicker({
+    value,
+    onChange,
+    options,
+}: {
+    value: string;
+    onChange: (value: string) => void;
+    options: string[];
+}) {
+    const [open, setOpen] = useState(false);
+    const [highlighted, setHighlighted] = useState(0);
+    const containerRef = useRef<HTMLDivElement>(null);
+
+    const filtered = useMemo(() => {
+        const query = value.trim().toUpperCase();
+        const matches = query ? options.filter((option) => option.includes(query)) : options;
+        return matches.slice(0, MAX_HV_OPTIONS_SHOWN);
+    }, [value, options]);
+
+    useEffect(() => {
+        function handlePointerDown(event: MouseEvent) {
+            if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+                setOpen(false);
+            }
+        }
+        document.addEventListener("mousedown", handlePointerDown);
+        return () => document.removeEventListener("mousedown", handlePointerDown);
+    }, []);
+
+    function selectOption(option: string) {
+        onChange(option);
+        setOpen(false);
+    }
+
+    function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+        if (event.key === "ArrowDown") {
+            event.preventDefault();
+            setOpen(true);
+            setHighlighted((current) => Math.min(current + 1, filtered.length - 1));
+        } else if (event.key === "ArrowUp") {
+            event.preventDefault();
+            setHighlighted((current) => Math.max(current - 1, 0));
+        } else if (event.key === "Enter") {
+            if (open && filtered[highlighted]) {
+                event.preventDefault();
+                selectOption(filtered[highlighted]!);
+            }
+        } else if (event.key === "Escape") {
+            setOpen(false);
+        }
+    }
+
+    return (
+        <div className="hv-picker" ref={containerRef}>
+            <input
+                type="text"
+                placeholder="es. HV09250"
+                value={value}
+                onChange={(event) => {
+                    onChange(event.target.value);
+                    setOpen(true);
+                    setHighlighted(0);
+                }}
+                onFocus={() => setOpen(true)}
+                onKeyDown={handleKeyDown}
+                role="combobox"
+                aria-expanded={open}
+                aria-autocomplete="list"
+                autoComplete="off"
+            />
+            {open && filtered.length > 0 && (
+                <ul className="hv-picker-list" role="listbox">
+                    {filtered.map((option, index) => (
+                        <li
+                            key={option}
+                            role="option"
+                            aria-selected={index === highlighted}
+                            className={
+                                index === highlighted ? "hv-picker-option hv-picker-option-active" : "hv-picker-option"
+                            }
+                            onMouseDown={(event) => {
+                                event.preventDefault();
+                                selectOption(option);
+                            }}
+                            onMouseEnter={() => setHighlighted(index)}
+                        >
+                            {option}
+                        </li>
+                    ))}
+                </ul>
+            )}
+        </div>
+    );
+}
 
 function SegmentedToggle<T extends string>({
     name,
@@ -108,16 +173,22 @@ export function HvView() {
     const [view, setView] = useState<HvBomView>("tree");
     const [flatRows, setFlatRows] = useState<HvBomLine[] | null>(null);
     const [treeRows, setTreeRows] = useState<HvBomTreeLine[] | null>(null);
-    const [collapsed, setCollapsed] = useState<Set<number>>(new Set());
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [hvOptions, setHvOptions] = useState<string[]>([]);
+
+    useEffect(() => {
+        getHvList()
+            .then(setHvOptions)
+            .catch((err) => console.error("[HvView] failed to load HV project list", err));
+    }, []);
 
     async function runLookup(projectCode: string, bomSource: HvBomSource, bomView: HvBomView) {
         setLoading(true);
         setError(null);
         setFlatRows(null);
         setTreeRows(null);
-        setCollapsed(new Set());
+        resetCollapse();
         try {
             if (bomView === "tree") {
                 setTreeRows(await getHvBomTree(projectCode, bomSource));
@@ -140,56 +211,9 @@ export function HvView() {
         runLookup(trimmed, source, view);
     }
 
-    // Every row annotated with whether it has children, independent of collapse state.
-    const annotatedRows = useMemo<Omit<DisplayTreeRow, "isCollapsed">[]>(() => {
-        if (!treeRows) {
-            return [];
-        }
-        return treeRows.map((row, index) => ({
-            ...row,
-            index,
-            hasChildren: index + 1 < treeRows.length && treeRows[index + 1]!.level > row.level,
-        }));
-    }, [treeRows]);
-
-    // The subset of rows actually shown: a row is hidden while it sits below a collapsed ancestor.
-    // Single pass over the (already-ordered) tree - once a collapsed row with children is hit,
-    // everything deeper than its level is skipped until the level returns to its own or shallower.
-    const visibleTreeRows = useMemo<DisplayTreeRow[]>(() => {
-        const result: DisplayTreeRow[] = [];
-        let hideBelowLevel: number | null = null;
-        for (const row of annotatedRows) {
-            if (hideBelowLevel !== null) {
-                if (row.level > hideBelowLevel) {
-                    continue;
-                }
-                hideBelowLevel = null;
-            }
-            const isCollapsed = collapsed.has(row.index);
-            result.push({ ...row, isCollapsed });
-            if (row.hasChildren && isCollapsed) {
-                hideBelowLevel = row.level;
-            }
-        }
-        return result;
-    }, [annotatedRows, collapsed]);
-
-    const toggleCollapse = useCallback((index: number) => {
-        setCollapsed((prev) => {
-            const next = new Set(prev);
-            if (next.has(index)) {
-                next.delete(index);
-            } else {
-                next.add(index);
-            }
-            return next;
-        });
-    }, []);
-
-    const expandAll = useCallback(() => setCollapsed(new Set()), []);
-    const collapseAll = useCallback(() => {
-        setCollapsed(new Set(annotatedRows.filter((row) => row.hasChildren).map((row) => row.index)));
-    }, [annotatedRows]);
+    const { visibleRows: visibleTreeRows, toggleCollapse, expandAll, collapseAll, reset: resetCollapse } = useTreeCollapse(
+        treeRows,
+    );
 
     const treeGridContext = useMemo<TreeGridContext>(() => ({ onToggle: toggleCollapse }), [toggleCollapse]);
 
@@ -200,12 +224,7 @@ export function HvView() {
                 <form className="hv-form" onSubmit={handleSubmit}>
                     <label>
                         Codice progetto
-                        <input
-                            type="text"
-                            placeholder="es. HV09250"
-                            value={code}
-                            onChange={(event) => setCode(event.target.value)}
-                        />
+                        <HvCodePicker value={code} onChange={setCode} options={hvOptions} />
                     </label>
 
                     <SegmentedToggle
@@ -273,7 +292,7 @@ export function HvView() {
                             </div>
                         </div>
                         <div className="hv-grid">
-                            <AgGridReact<DisplayTreeRow>
+                            <AgGridReact<DisplayTreeRow<HvBomTreeLine>>
                                 theme={themeQuartz}
                                 rowData={visibleTreeRows}
                                 columnDefs={TREE_COLUMN_DEFS}

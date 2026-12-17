@@ -19,7 +19,7 @@ namespace PdmThumbnailService
         // METHODS
         public static int Main(string[] args)
         {
-            string[] commands = { "update", "approve", "distinta", "configs" };
+            string[] commands = { "update", "approve", "distinta", "configs", "distinta2" };
 
             int run = -1;
             for(int i = 0; i < commands.Length; i++)
@@ -48,6 +48,9 @@ namespace PdmThumbnailService
                     break;
                 case 3:
                     RunConfigurations(args[1]);
+                    break;
+                case 4:
+                    RunDistinta2(args[1], args.Length > 2 ? args[2] : "Default");
                     break;
                 default:
                     Console.WriteLine(usageError);
@@ -216,6 +219,176 @@ namespace PdmThumbnailService
 
             Console.WriteLine("======================= BOM END ===========================");
         }
+
+    // Every caption the "BOM" layout exposes, confirmed live against the vault (see git history
+    // for the one-off RunInspectBom diagnostic this was derived from): CODICE, REV, DESCRIZIONE,
+    // QTA (EdmBomCol_RefCount, not a Variable column), IT_SURFACE_TREATMENT, IT_THERMAL_TREATMENT,
+    // IT_MATERIAL_CODE, ROW_DIMENSION, TOTAL_WEIGHT, COST - no "Type" column exists in this layout.
+    private static readonly string[] Distinta2Captions =
+    {
+        "CODICE", "REV", "DESCRIZIONE", "QTA", "IT_SURFACE_TREATMENT", "IT_THERMAL_TREATMENT",
+        "IT_MATERIAL_CODE", "ROW_DIMENSION", "TOTAL_WEIGHT", "COST",
+    };
+
+    // One BOM row's full set of fields, captured alongside the plain "{level} {code} {qty}"
+    // string ComputeQuantities already knows how to turn into correct per-leaf totals (summed
+    // across every branch a part occurs in) - these extra fields never depend on tree position
+    // (two occurrences of the same part share the same description/material/etc.), so they're
+    // looked up by zipping this list with ComputeQuantities(bom)'s same-order, same-length result
+    // rather than re-keying by code (which would break on the rare "VUOTO N" placeholder code).
+    private class Distinta2Row
+    {
+        public string Rev = "";
+        public string Description = "";
+        public string SurfaceTreatment = "";
+        public string ThermalTreatment = "";
+        public string MaterialCode = "";
+        public string RowDimension = "";
+        public string TotalWeight = "";
+        public string Cost = "";
+    }
+
+    /**
+     * Copy of RunDistinta's flat-view path, extended to pull every column the "BOM" layout
+     * exposes (see Distinta2Captions) instead of just CODICE/QTA - description, revision,
+     * surface/thermal treatment, material code, row dimension, total weight, and cost.
+     * Resolves each field by the column's caption rather than a hardcoded index, so it still
+     * works if the layout's column order ever changes. Emits one pipe-delimited line per leaf
+     * line - "|" rather than space, since DESCRIZIONE and the rare "VUOTO N" placeholder code
+     * both legitimately contain spaces. TOTAL_WEIGHT/ROW_DIMENSION come back as e.g. "24.155 Kg"/
+     * "0.943 mq" (unit-suffixed, period decimal) and COST as e.g. "135,7413" (comma decimal,
+     * Italian) - both left as raw text for the Node-side parser to normalize.
+     */
+    public static void RunDistinta2(string part, string configuration = "Default", bool skipEmpty = true)
+    {
+        SQL sql = new SQL();
+        PDM pdm = new PDM(sql, true);
+
+        IEdmVault11 vault2 = (IEdmVault11)pdm.vault;
+        IEdmBomMgr2 bomMgr = (IEdmBomMgr2)vault2.CreateUtility(EdmUtility.EdmUtil_BomMgr);
+
+        EdmBomLayout2[] layouts;
+        bomMgr.GetBomLayouts2(out layouts);
+
+        PDMObject obj = pdm.searchFile(part);
+
+        Console.WriteLine($"======================= {part} ===========================");
+        Console.WriteLine("======================= BOM START ===========================");
+
+        if (obj == null)
+        {
+            // Same two-line "not found" sentinel as RunDistinta (root + MANCA_3D) - getPdmBom's
+            // flat parser already knows to drop a leading row whose code equals the queried part,
+            // leaving just MANCA_3D as a visible, flaggable BOM line.
+            Console.WriteLine($"{part}|1||||||||");
+            Console.WriteLine("MANCA_3D|1||||||||");
+            Console.WriteLine("======================= BOM END ===========================");
+            return;
+        }
+        IEdmFile11 file = (IEdmFile11)obj.file;
+
+        IEdmBomView3 bomView = (IEdmBomView3)file.GetComputedBOM("BOM", 0, configuration, (int)EdmBomFlag.EdmBf_AsBuilt + (int)EdmBomFlag.EdmBf_ShowSelected);
+
+        EdmBomColumn[] ppoColumns;
+        bomView.GetColumns(out ppoColumns);
+
+        // Caption -> column index, resolved once rather than per row/column.
+        var columnIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int j = 0; j < ppoColumns.Length; j++)
+        {
+            string caption = (ppoColumns[j].mbsCaption ?? "").Trim();
+            if (caption.Length > 0 && !columnIndex.ContainsKey(caption))
+            {
+                columnIndex[caption] = j;
+            }
+        }
+
+        string GetField(IEdmBomCell row, string caption)
+        {
+            if (!columnIndex.TryGetValue(caption, out int j))
+            {
+                return "";
+            }
+            object response, computedValue;
+            string cfg;
+            bool readOnly;
+            row.GetVar(ppoColumns[j].mlVariableID, ppoColumns[j].meType, out response, out computedValue, out cfg, out readOnly);
+            return Convert.ToString(response) ?? "";
+        }
+
+        object[] rows;
+        bomView.GetRows(out rows);
+
+        int emptyCount = 0;
+        List<string> bom = new List<string>();
+        List<Distinta2Row> extras = new List<Distinta2Row>();
+
+        for (int i = 0; i < rows.Length; i++)
+        {
+            IEdmBomCell ppoRow = (IEdmBomCell)rows[i];
+            int level = ppoRow.GetTreeLevel();
+
+            string code = GetField(ppoRow, "CODICE");
+            if (code.Length == 0)
+            {
+                emptyCount++;
+                code = $"VUOTO {emptyCount}";
+                if (skipEmpty)
+                {
+                    continue;
+                }
+            }
+            if (code.Length != 12)
+            {
+                code = to12Digits(code);
+            }
+
+            string qtyText = GetField(ppoRow, "QTA");
+            if (qtyText.Length == 0)
+            {
+                qtyText = "1";
+            }
+
+            bom.Add($"{level} {code} {qtyText}");
+            extras.Add(new Distinta2Row
+            {
+                Rev = GetField(ppoRow, "REV"),
+                Description = GetField(ppoRow, "DESCRIZIONE"),
+                SurfaceTreatment = GetField(ppoRow, "IT_SURFACE_TREATMENT"),
+                ThermalTreatment = GetField(ppoRow, "IT_THERMAL_TREATMENT"),
+                MaterialCode = GetField(ppoRow, "IT_MATERIAL_CODE"),
+                RowDimension = GetField(ppoRow, "ROW_DIMENSION"),
+                TotalWeight = GetField(ppoRow, "TOTAL_WEIGHT"),
+                Cost = GetField(ppoRow, "COST"),
+            });
+        }
+
+        List<BomQtyRow> computed = ComputeQuantities(bom);
+        for (int i = 0; i < computed.Count; i++)
+        {
+            BomQtyRow row = computed[i];
+            if (!row.IsLeaf)
+            {
+                continue;
+            }
+            Distinta2Row extra = extras[i];
+            Console.WriteLine(string.Join(
+                "|",
+                row.Code,
+                row.TotalQty.ToString(CultureInfo.InvariantCulture),
+                extra.Description,
+                extra.Rev,
+                extra.SurfaceTreatment,
+                extra.ThermalTreatment,
+                extra.MaterialCode,
+                extra.RowDimension,
+                extra.TotalWeight,
+                extra.Cost
+            ));
+        }
+
+        Console.WriteLine("======================= BOM END ===========================");
+    }
 
     // Lists the SOLIDWORKS configurations PDM knows about for `part`, so the Distinta page can
     // offer a dropdown instead of always passing "Default" to RunDistinta's new `configuration`

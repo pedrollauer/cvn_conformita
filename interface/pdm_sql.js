@@ -59,6 +59,15 @@ function globToSqlLike(pattern) {
     const escaped = pattern.replace(/[\\%_]/g, (ch) => `\\${ch}`);
     return escaped.replace(/\*/g, "%").replace(/\?/g, "_");
 }
+/** ERP (LN) cleans a leading '0' off its own item codes, PDM's filenames keep it - same
+ * normalization app.ts's stripLeadingZero uses to match the two sides' codes. */
+function stripLeadingZero(code) {
+    return code.length > 1 && code.startsWith("0") ? code.slice(1) : code;
+}
+const PART_ATTRIBUTE_VARIABLES = ["Material", "ShapeAndMaterial", "TOTAL_WEIGHT"];
+// Each code contributes 2 bound filename params (.SLDPRT/.SLDASM) - SQL Server caps a query at
+// ~2100 bound parameters, so 500 codes (1000 params) leaves comfortable headroom.
+const PART_ATTRIBUTE_CHUNK_SIZE = 500;
 /**
  * Read-only connector to the SOLIDWORKS PDM vault database.
  *
@@ -294,6 +303,79 @@ class PdmSql {
             });
         }
         return files;
+    }
+    /**
+     * Material/raw-material/weight for many part codes at once, read straight from the vault's
+     * own EPDM data-card variables (Variable/VariableValue) rather than SOLIDWORKS automation -
+     * see PartAttributes for which variable backs which field. EPDM only writes a new
+     * VariableValue row when a variable's value actually changes, not on every revision (e.g. a
+     * part's weight might last have changed at revision 13 even though it's now at revision 24),
+     * so this takes each variable's highest-RevisionNo row rather than requiring an exact match
+     * against Documents.LatestRevisionNo - confirmed against the live vault, where a strict
+     * equality match silently dropped TOTAL_WEIGHT for a part last re-weighed several revisions
+     * before its current one.
+     *
+     * Matches by exact filename (`<code>.SLDPRT` / `<code>.SLDASM`) rather than stripping the
+     * extension off every Documents row, so the comparison stays sargable; extension casing
+     * varies in the vault ("...sldprt" vs "...SLDPRT") but the vault's collation is
+     * case-insensitive like the rest of this file's queries, so a single-case literal matches
+     * both. `codes` are queried exactly as given (just trimmed) - PDM's own filenames keep
+     * whatever leading zero they have, and "ERP strips it, PDM keeps it" isn't actually universal
+     * (some code families, e.g. "01*", keep the zero on both sides), so the caller is expected to
+     * pass both the as-given and zero-stripped form as separate entries when they differ, same as
+     * getLastPurchaseBatch. The result map is keyed by the zero-stripped/canonical form regardless
+     * of which variant's filename actually existed, so PDM's and LN's own forms both resolve to
+     * one entry.
+     *
+     * Chunked into PART_ATTRIBUTE_CHUNK_SIZE-sized batches to stay under SQL Server's ~2100
+     * bound-parameter limit for the large code lists scripts/buildHvDb.ts passes in. Codes with
+     * no matching document, or no variables at all, are simply absent from the result.
+     */
+    async getPartAttributesBatch(codes) {
+        const result = new Map();
+        const uniqueCodes = [...new Set(codes.map((code) => code.trim()))];
+        for (let i = 0; i < uniqueCodes.length; i += PART_ATTRIBUTE_CHUNK_SIZE) {
+            const chunk = uniqueCodes.slice(i, i + PART_ATTRIBUTE_CHUNK_SIZE);
+            const params = {};
+            const filenameParams = [];
+            chunk.forEach((code, idx) => {
+                const prtKey = `p${idx}`;
+                const asmKey = `a${idx}`;
+                params[prtKey] = `${code}.SLDPRT`;
+                params[asmKey] = `${code}.SLDASM`;
+                filenameParams.push(`@${prtKey}`, `@${asmKey}`);
+            });
+            const rows = await this.query(`SELECT d.Filename AS filename, v.VariableName AS variableName, latest.ValueText AS valueText
+                 FROM Documents d
+                 JOIN Variable v ON v.VariableName IN ('${PART_ATTRIBUTE_VARIABLES.join("', '")}')
+                 CROSS APPLY (
+                     SELECT TOP 1 vv.ValueText
+                     FROM VariableValue vv
+                     WHERE vv.DocumentID = d.DocumentID AND vv.VariableID = v.VariableID
+                     ORDER BY vv.RevisionNo DESC
+                 ) AS latest
+                 WHERE d.Deleted = 0
+                   AND d.Filename IN (${filenameParams.join(", ")})`, params);
+            for (const row of rows) {
+                const code = stripLeadingZero(row.filename.replace(/\.(sldprt|sldasm)$/i, ""));
+                let attrs = result.get(code);
+                if (!attrs) {
+                    attrs = { code, material: null, rawMaterial: null, totalWeight: null };
+                    result.set(code, attrs);
+                }
+                const value = row.valueText?.trim() || null;
+                if (row.variableName === "Material") {
+                    attrs.material = value;
+                }
+                else if (row.variableName === "ShapeAndMaterial") {
+                    attrs.rawMaterial = value;
+                }
+                else if (row.variableName === "TOTAL_WEIGHT") {
+                    attrs.totalWeight = value ? parseFloat(value) : null;
+                }
+            }
+        }
+        return result;
     }
 }
 exports.PdmSql = PdmSql;

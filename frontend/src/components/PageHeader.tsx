@@ -9,6 +9,7 @@ const NAV_LINKS = [
     { to: "/distinta", label: "Checkin" },
     { to: "/distinta-bom", label: "Distinta" },
     { to: "/hv", label: "HV" },
+    { to: "/hv-range", label: "HV intervallo" },
 ];
 
 interface PageHeaderProps {

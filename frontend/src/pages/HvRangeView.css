@@ -1,0 +1,183 @@
+.hvr-view {
+    min-height: 100vh;
+}
+
+.hvr-body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+    padding: 1.25rem 1.5rem;
+    max-width: 1800px;
+    width: 100%;
+    margin: 0 auto;
+    box-sizing: border-box;
+}
+
+.hvr-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+}
+
+.hvr-controls-row {
+    display: flex;
+    align-items: end;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+}
+
+.hvr-inflation-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+}
+
+.hvr-inflation-field select,
+.hvr-inflation-field input {
+    padding: 0.4rem 0.5rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface-1);
+    color: var(--text-primary);
+    font-size: 0.85rem;
+}
+
+.hvr-inflation-field select {
+    min-width: 14rem;
+}
+
+.hvr-rate-input {
+    width: 5rem;
+}
+
+.hvr-toggle {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+}
+
+.hvr-toggle-option {
+    position: relative;
+    display: flex;
+    align-items: center;
+    padding: 0.4rem 0.75rem;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    background: var(--surface-1);
+    cursor: pointer;
+    user-select: none;
+    transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+.hvr-toggle-option + .hvr-toggle-option {
+    border-left: 1px solid var(--border);
+}
+
+.hvr-toggle-option input {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.hvr-toggle-option:has(input:checked) {
+    background: var(--series-1);
+    color: #ffffff;
+}
+
+.hvr-toggle-option:hover:not(:has(input:checked)) {
+    background: color-mix(in srgb, var(--series-1) 12%, var(--surface-1));
+}
+
+.hvr-controls-row button {
+    padding: 0.45rem 0.9rem;
+    border: 1px solid var(--series-1);
+    background: var(--series-1);
+    color: #ffffff;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 0.85rem;
+}
+
+.hvr-controls-row button:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+.hvr-error {
+    margin: 0;
+    font-size: 0.85rem;
+    color: var(--status-critical);
+}
+
+.hvr-caption {
+    margin: 0;
+    font-size: 0.85rem;
+    color: var(--text-muted);
+}
+
+.hvr-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+}
+
+.hvr-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    padding: 0.55rem 0.9rem;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-1);
+    min-width: 11rem;
+}
+
+.hvr-stat-label {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+.hvr-stat-value {
+    font-size: 1rem;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.hvr-stat-note {
+    font-size: 0.75rem;
+    font-weight: 400;
+    color: var(--text-muted);
+}
+
+.hvr-grid {
+    height: 65vh;
+    min-height: 400px;
+    width: 100%;
+}
+
+.hvr-grid .ag-cell.hvr-tree-computed {
+    font-style: italic;
+    color: var(--text-muted);
+}
+
+/* A rolled-up cost missing at least one direct child (unpriced, or currency mismatch) - a lower
+ * bound, not the full cost, so it gets its own color rather than blending into the plain italic
+ * "complete estimate" styling above. */
+.hvr-grid .ag-cell.hvr-tree-partial {
+    font-style: italic;
+    color: var(--status-warning);
+}
+
+/* LN's standard/estimated cost (tticpr007100) - a code that's never actually been through a
+ * purchase order, so this is a generic standing estimate rather than a real recorded price. Its
+ * own muted color keeps it visually distinct from both a real price and the tree's rolled-up
+ * estimate colors above. */
+.hvr-grid .ag-cell.hvr-estimated {
+    font-style: italic;
+    color: var(--series-2, var(--text-muted));
+}

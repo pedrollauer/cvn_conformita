@@ -12,6 +12,7 @@
     "@radix-ui/react-slider": "^1.6.1",
     "ag-grid-community": "^36.3.0",
     "ag-grid-react": "^36.3.0",
+    "exceljs": "^4.4.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "react-router-dom": "^7.9.5",

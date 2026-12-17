@@ -5,6 +5,7 @@ import { ConsoleView } from "./pages/ConsoleView";
 import { DistintaView } from "./pages/DistintaView";
 import { DistintaBomView } from "./pages/DistintaBomView";
 import { HvView } from "./pages/HvView";
+import { HvRangeView } from "./pages/HvRangeView";
 import { PartsDataProvider } from "./data/PartsDataContext";
 
 // Scopes the (large, slow) parts dataset fetch to just the routes that need it - without this
@@ -29,6 +30,7 @@ export default function App() {
             <Route path="/distinta" element={<DistintaView />} />
             <Route path="/distinta-bom" element={<DistintaBomView />} />
             <Route path="/hv" element={<HvView />} />
+            <Route path="/hv-range" element={<HvRangeView />} />
             {/* Future pages go here, e.g. <Route path="/approvals" element={<ApprovalsView />} /> */}
         </Routes>
     );

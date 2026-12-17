@@ -14,8 +14,19 @@ import { PdmSql } from "./interface/pdm_sql";
 import { ActivitySql } from "./interface/activity";
 import { DistintaSql } from "./interface/distinta_sql";
 import { ErpSql } from "./interface/erp_sql";
-import { getLnBom, getProjectTopItems } from "./interface/erp_bom";
+import {
+    getItemCost,
+    getLastPurchase,
+    getLnBom,
+    getLnBomTree,
+    getProjectTopItems,
+    listKnownProjectCodes,
+} from "./interface/erp_bom";
 import { getPdmBom, getPdmBomTree, getPdmConfigurations } from "./interface/pdmBomCli";
+import { HvDb, type HvDbRow, type HvDbTreeRow } from "./interface/hv_db";
+import { adjustForInflation, type InflationMethod } from "./inflationIndex";
+
+const INFLATION_METHODS: InflationMethod[] = ["none", "fixed-rate", "istat-nic", "istat-ppi-metal"];
 
 const SCRIPT_ID = 1;
 
@@ -28,6 +39,22 @@ app.use(compression({ filter: (req, res) => req.path !== "/api/console/stream" &
 app.use(express.json());
 
 const api = express.Router();
+
+// res.json() builds the whole response as one JS string via JSON.stringify before writing it -
+// for hv.db's largest project-range tree queries (full HV range, PDM/LN_TREE, 1-3M+ rows) that
+// single string can exceed V8's ~512MB max string length and throw "Invalid string length".
+// Writing each row's own (small) JSON.stringify to the socket separately avoids ever building
+// one oversized string, no matter how many rows there are.
+function streamJsonArray(res: express.Response, rows: readonly unknown[]): void {
+    res.setHeader("Content-Type", "application/json");
+    res.write("[");
+    for (let i = 0; i < rows.length; i++) {
+        if (i > 0) res.write(",");
+        res.write(JSON.stringify(rows[i]));
+    }
+    res.write("]");
+    res.end();
+}
 
 api.post("/scheduler/run/:id", (req, res) => {
     const id = Number(req.params.id);
@@ -402,18 +429,42 @@ export interface HvBomTreeLine {
     totalQuantity: number;
 }
 
+// LN's standard cost price for a single part code, plus its most recent purchase order line -
+// see getItemCost/getLastPurchase for where each comes from. The cost price can be years stale
+// for a part that hasn't gone through a cost recalculation since; lastPurchase's orderDate is
+// what you'd actually use to inflate/re-price it to today.
+api.get("/cost", async (req, res) => {
+    const part = typeof req.query.part === "string" ? req.query.part.trim() : "";
+    if (!part) {
+        res.status(400).json({ error: "part is required" });
+        return;
+    }
+
+    const erp = new ErpSql();
+    try {
+        const [cost, lastPurchase] = await Promise.all([getItemCost(erp, part), getLastPurchase(erp, part)]);
+        if (!cost && !lastPurchase) {
+            res.status(404).json({ error: `No cost price or purchase history found in LN for part "${part}"` });
+            return;
+        }
+        res.json({ ...cost, lastPurchase });
+    } catch (err) {
+        res.status(502).json({ error: `LN cost lookup failed: ${err instanceof Error ? err.message : String(err)}` });
+    } finally {
+        await erp.close();
+    }
+});
+
 // Flat or tree BOM for an entire HV project (e.g. "HV09250"), from a single source rather than a
 // PDM-vs-LN comparison - the HV page's data source. A project code isn't itself a PDM file or a
 // distinct BOM root - LN's ttipcs025100 links the project to its real top-level item code(s)
 // (e.g. "3815806630"), each of whose own BOM (in either PDM or LN) already contains everything
-// under it. A project can have more than one such machine (see getProjectTopItems), so PDM:
-// resolve all of them via getProjectTopItems, then reuse the exact same getPdmBom/getPdmBomTree
-// paths /distinta/compare already uses for a plain part code - once per machine. Flat mode sums
+// under it. A project can have more than one such machine (see getProjectTopItems), so: resolve
+// all of them via getProjectTopItems, then reuse the exact same per-source BOM paths
+// /distinta/compare already uses for a plain part code - once per machine. Flat mode sums
 // duplicate codes across machines (order doesn't matter, there's no tree to preserve); tree mode
 // just concatenates each machine's own tree in turn (each with its own level-0 root) and keeps
-// their internal order, since re-sorting would destroy the hierarchy. LN isn't implemented yet -
-// see scripts/syncProjects.ts's fetchLeafProjectPairs for the project-number-based explosion that
-// side will eventually reuse (getLnBom could also just be called with each resolved item code).
+// their internal order, since re-sorting would destroy the hierarchy.
 api.get("/hv/bom", async (req, res) => {
     const code = typeof req.query.code === "string" ? req.query.code.trim() : "";
     const source = typeof req.query.source === "string" ? req.query.source.trim().toLowerCase() : "";
@@ -431,11 +482,6 @@ api.get("/hv/bom", async (req, res) => {
         return;
     }
 
-    if (source === "ln") {
-        res.status(501).json({ error: "LN source for /hv/bom is not implemented yet" });
-        return;
-    }
-
     const erp = new ErpSql();
     try {
         const topItems = await getProjectTopItems(erp, code);
@@ -447,7 +493,10 @@ api.get("/hv/bom", async (req, res) => {
         const filterPrefixes = loadFilterOutPrefixes();
 
         if (view === "tree") {
-            const treeGroups = await Promise.all(topItems.map((item) => getPdmBomTree(item)));
+            const treeGroups =
+                source === "ln"
+                    ? await Promise.all(topItems.map((item) => getLnBomTree(erp, item.code, item.rawMitm)))
+                    : await Promise.all(topItems.map((item) => getPdmBomTree(item.code)));
             const treeRows: HvBomTreeLine[] = treeGroups
                 .flat()
                 .filter((line) => !isFilteredOut(line.code, filterPrefixes))
@@ -461,9 +510,12 @@ api.get("/hv/bom", async (req, res) => {
             return;
         }
 
-        const pdmLineGroups = await Promise.all(topItems.map((item) => getPdmBom(item)));
+        const lineGroups =
+            source === "ln"
+                ? await Promise.all(topItems.map((item) => getLnBom(erp, item.code, item.rawMitm)))
+                : await Promise.all(topItems.map((item) => getPdmBom(item.code)));
         const merged = new Map<string, number>();
-        for (const lines of pdmLineGroups) {
+        for (const lines of lineGroups) {
             for (const line of lines) {
                 merged.set(line.code, (merged.get(line.code) ?? 0) + line.quantity);
             }
@@ -475,7 +527,8 @@ api.get("/hv/bom", async (req, res) => {
             .sort((a, b) => a.code.localeCompare(b.code));
         res.json(rows);
     } catch (err) {
-        res.status(502).json({ error: `PDM BOM lookup failed: ${err instanceof Error ? err.message : String(err)}` });
+        const sourceLabel = source === "ln" ? "LN" : "PDM";
+        res.status(502).json({ error: `${sourceLabel} BOM lookup failed: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
         await erp.close();
     }
@@ -491,6 +544,149 @@ api.get("/pdm/running-tasks", async (_req, res) => {
         res.status(502).json({ error: `PDM query failed: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
         await pdm.close();
+    }
+});
+
+// Every distinct HV project code LN knows about, for the HV page's searchable project picker.
+api.get("/hv/list", async (_req, res) => {
+    const erp = new ErpSql();
+    try {
+        res.json(await listKnownProjectCodes(erp));
+    } catch (err) {
+        res.status(502).json({ error: `LN project list lookup failed: ${err instanceof Error ? err.message : String(err)}` });
+    } finally {
+        await erp.close();
+    }
+});
+
+// Numeric span of HV project numbers in C:\db\hv.db's precomputed snapshot (see
+// scripts/buildHvDb.ts) - sizes the HV-range page's slider.
+api.get("/hv/db/range", (_req, res) => {
+    const hvDb = new HvDb({ readOnly: true });
+    try {
+        res.json(hvDb.getProjectRange());
+    } catch (err) {
+        res.status(502).json({ error: `hv.db read failed: ${err instanceof Error ? err.message : String(err)}` });
+    } finally {
+        hvDb.close();
+    }
+});
+
+export interface HvDbBomRow extends HvDbRow {
+    /** Today's equivalent of lastPurchaseUnitPrice under the request's `inflation` method, or
+     * null when no correction was requested, the row has no price/purchase date to adjust from,
+     * or (for the ISTAT methods) config/inflationIndices.json has no index data covering the
+     * relevant months yet - see inflationIndex.ts. Computed fresh per request, not stored in
+     * hv.db, so it's always "as of now" rather than "as of the last rebuild". */
+    inflationAdjustedPrice: number | null;
+}
+
+export interface HvDbBomTreeRow extends HvDbTreeRow {
+    /** Same meaning as HvDbBomRow's inflationAdjustedPrice, applied to this row's unitPrice
+     * (whether that's a direct LN purchase price or buildHvDb.ts's rolled-up assembly cost). */
+    inflationAdjustedPrice: number | null;
+}
+
+function resolveInflation(
+    price: number | null,
+    date: string | null,
+    method: InflationMethod,
+    ratePercent: number | undefined,
+): number | null {
+    // "none" doesn't need a reference date at all (adjustForInflation's "none" branch just
+    // returns the price back) - only gate on the date for methods that actually use it, so a row
+    // with a price but no date yet (hv.db not rebuilt since lastPurchaseDate was added) still
+    // shows its price as-is under "none" instead of going blank.
+    if (price === null || (method !== "none" && date === null)) {
+        return null;
+    }
+    return adjustForInflation(price, date ?? "", {
+        method,
+        ...(ratePercent !== undefined ? { annualRatePercent: ratePercent } : {}),
+    });
+}
+
+// Shared by both view modes below: from/to/source/inflation/rate are parsed and validated the
+// same way regardless of whether the response ends up flat or tree-shaped.
+function parseHvDbBomParams(
+    req: express.Request,
+):
+    | { ok: true; from: number; to: number; source: "pdm" | "ln"; inflationMethod: InflationMethod; rateParam: number | undefined }
+    | { ok: false; error: string } {
+    const from = Number(req.query.from);
+    const to = Number(req.query.to);
+    const source = typeof req.query.source === "string" ? req.query.source.trim().toLowerCase() : "";
+    const inflationParam = typeof req.query.inflation === "string" ? req.query.inflation.trim() : "none";
+    const rateParam = req.query.rate !== undefined ? Number(req.query.rate) : undefined;
+    if (!Number.isFinite(from) || !Number.isFinite(to)) {
+        return { ok: false, error: "from and to must be numbers" };
+    }
+    if (source !== "pdm" && source !== "ln") {
+        return { ok: false, error: "source must be 'pdm' or 'ln'" };
+    }
+    if (!INFLATION_METHODS.includes(inflationParam as InflationMethod)) {
+        return { ok: false, error: `inflation must be one of: ${INFLATION_METHODS.join(", ")}` };
+    }
+    if (rateParam !== undefined && !Number.isFinite(rateParam)) {
+        return { ok: false, error: "rate must be a number" };
+    }
+    return { ok: true, from, to, source, inflationMethod: inflationParam as InflationMethod, rateParam };
+}
+
+// BOM rows for every HV project whose number falls in [from, to], from a single source - reads
+// the precomputed C:\db\hv.db snapshot (built by scripts/buildHvDb.ts) instead of live PDM/LN
+// queries per project, so a whole range of projects' BOMs comes back in one query. The HV-range
+// page's data source. `view` (default "flat") picks the merged leaf-only table (HvDbBomRow,
+// PDM/LN) or the full per-project tree (HvDbBomTreeRow, PDM_TREE/LN_TREE, assembly rows included
+// - see buildHvDb.ts's rollUpTreeCosts for how those get a cost despite never being purchased
+// directly). `inflation` (default "none") picks which correction inflationIndex.ts applies to
+// the price column; `rate` is the annual percentage for "fixed-rate" (default 0, i.e. no-op, if
+// omitted).
+api.get("/hv/db/bom", (req, res) => {
+    const view = typeof req.query.view === "string" ? req.query.view.trim().toLowerCase() : "flat";
+    if (view !== "flat" && view !== "tree") {
+        res.status(400).json({ error: "view must be 'flat' or 'tree'" });
+        return;
+    }
+    const parsed = parseHvDbBomParams(req);
+    if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error });
+        return;
+    }
+    const { from, to, source, inflationMethod, rateParam } = parsed;
+
+    const hvDb = new HvDb({ readOnly: true });
+    try {
+        const filterPrefixes = loadFilterOutPrefixes();
+        if (view === "tree") {
+            const treeRows: HvDbBomTreeRow[] = hvDb
+                .getTreeRange(source === "ln" ? "LN_TREE" : "PDM_TREE", from, to)
+                .filter((row) => !isFilteredOut(row.code, filterPrefixes))
+                .map((row) => ({
+                    ...row,
+                    inflationAdjustedPrice: resolveInflation(row.unitPrice, row.lastPurchaseDate, inflationMethod, rateParam),
+                }));
+            streamJsonArray(res, treeRows);
+            return;
+        }
+
+        const rows: HvDbBomRow[] = hvDb
+            .getRange(source === "ln" ? "LN" : "PDM", from, to)
+            .filter((row) => !isFilteredOut(row.code, filterPrefixes))
+            .map((row) => ({
+                ...row,
+                inflationAdjustedPrice: resolveInflation(
+                    row.lastPurchaseUnitPrice,
+                    row.lastPurchaseDate,
+                    inflationMethod,
+                    rateParam,
+                ),
+            }));
+        streamJsonArray(res, rows);
+    } catch (err) {
+        res.status(502).json({ error: `hv.db read failed: ${err instanceof Error ? err.message : String(err)}` });
+    } finally {
+        hvDb.close();
     }
 });
 

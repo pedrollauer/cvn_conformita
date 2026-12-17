@@ -36,6 +36,16 @@ export interface VaultFile {
     /** Full local path, e.g. "C:\_CavannaPDM\CAD\PARTI\73 - PARTI SEMPLICI\11 - CARTER E PROTEZIONI\731110143578.SLDPRT". */
     path: string;
 }
+export interface PartAttributes {
+    code: string;
+    /** EPDM variable "Material" - the material grade/type, e.g. "INOX", "C40". */
+    material: string | null;
+    /** EPDM variable "ShapeAndMaterial" - the raw stock shape + material, e.g.
+     * "TUBOLARE SALDATO INOX AISI 304", "LAMIERA PIANA INOX". */
+    rawMaterial: string | null;
+    /** EPDM variable "TOTAL_WEIGHT", parsed out of its "24.155 Kg" text, in kg. */
+    totalWeight: number | null;
+}
 /**
  * Read-only connector to the SOLIDWORKS PDM vault database.
  *
@@ -91,6 +101,34 @@ export declare class PdmSql {
      * folder would otherwise appear once per folder link).
      */
     findApprovedCadFiles(pattern: string): Promise<VaultFile[]>;
+    /**
+     * Material/raw-material/weight for many part codes at once, read straight from the vault's
+     * own EPDM data-card variables (Variable/VariableValue) rather than SOLIDWORKS automation -
+     * see PartAttributes for which variable backs which field. EPDM only writes a new
+     * VariableValue row when a variable's value actually changes, not on every revision (e.g. a
+     * part's weight might last have changed at revision 13 even though it's now at revision 24),
+     * so this takes each variable's highest-RevisionNo row rather than requiring an exact match
+     * against Documents.LatestRevisionNo - confirmed against the live vault, where a strict
+     * equality match silently dropped TOTAL_WEIGHT for a part last re-weighed several revisions
+     * before its current one.
+     *
+     * Matches by exact filename (`<code>.SLDPRT` / `<code>.SLDASM`) rather than stripping the
+     * extension off every Documents row, so the comparison stays sargable; extension casing
+     * varies in the vault ("...sldprt" vs "...SLDPRT") but the vault's collation is
+     * case-insensitive like the rest of this file's queries, so a single-case literal matches
+     * both. `codes` are queried exactly as given (just trimmed) - PDM's own filenames keep
+     * whatever leading zero they have, and "ERP strips it, PDM keeps it" isn't actually universal
+     * (some code families, e.g. "01*", keep the zero on both sides), so the caller is expected to
+     * pass both the as-given and zero-stripped form as separate entries when they differ, same as
+     * getLastPurchaseBatch. The result map is keyed by the zero-stripped/canonical form regardless
+     * of which variant's filename actually existed, so PDM's and LN's own forms both resolve to
+     * one entry.
+     *
+     * Chunked into PART_ATTRIBUTE_CHUNK_SIZE-sized batches to stay under SQL Server's ~2100
+     * bound-parameter limit for the large code lists scripts/buildHvDb.ts passes in. Codes with
+     * no matching document, or no variables at all, are simply absent from the result.
+     */
+    getPartAttributesBatch(codes: string[]): Promise<Map<string, PartAttributes>>;
 }
 export {};
 //# sourceMappingURL=pdm_sql.d.ts.map

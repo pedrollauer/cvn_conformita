@@ -1,0 +1,373 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.HvDb = void 0;
+const node_sqlite_1 = require("node:sqlite");
+const DB_PATH = "C:\\db\\hv.db";
+const FLAT_TABLES = ["PDM", "LN"];
+const TREE_TABLES = ["PDM_TREE", "LN_TREE"];
+function toTreeRow(row) {
+    return { ...row, isComputedCost: row.isComputedCost !== 0, isPartialCost: row.isPartialCost !== 0 };
+}
+/**
+ * Owns C:\db\hv.db - the per-HV-project distinta snapshot built by scripts/buildHvDb.ts.
+ * PDM and LN are identically-shaped flat tables holding that project's merged leaf-level BOM
+ * from each respective source (code + quantity), enriched with attributes that always come from
+ * one fixed source regardless of which table the row sits in: lastPurchaseUnitPrice/currency/
+ * lastPurchaseDate always from LN (interface/erp_bom.ts's getLastPurchase), rawMaterial/material/
+ * totalWeight always from PDM's own EPDM data-card variables (interface/pdm_sql.ts's
+ * getPartAttributesBatch). PDM_TREE/LN_TREE are the same enrichment over the *un-flattened* tree
+ * (every BOM row, not just leaves) from each source, plus buildHvDb.ts's cost rollup for
+ * assembly-level rows that are never themselves purchased.
+ */
+class HvDb {
+    db;
+    /** `readOnly` is for callers that only ever read (e.g. the API server) - it skips the
+     * CREATE TABLE statements (which need write access) since by the time anything reads this
+     * db, scripts/buildHvDb.ts has already created it, and opens with a busy timeout so a
+     * concurrent rebuild's write transaction doesn't surface as "database is locked". */
+    constructor(options) {
+        if (options?.readOnly) {
+            this.db = new node_sqlite_1.DatabaseSync(DB_PATH, { readOnly: true, timeout: 5000 });
+            return;
+        }
+        this.db = new node_sqlite_1.DatabaseSync(DB_PATH, { timeout: 10000 });
+        for (const table of FLAT_TABLES) {
+            this.db.exec(`
+                CREATE TABLE IF NOT EXISTS ${table} (
+                    project TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    quantity REAL NOT NULL,
+                    last_purchase_unit_price REAL,
+                    currency TEXT,
+                    raw_material TEXT,
+                    material TEXT,
+                    total_weight REAL,
+                    description TEXT,
+                    PRIMARY KEY (project, code)
+                )
+            `);
+            // Added after the table already existed in the wild - CREATE TABLE IF NOT EXISTS
+            // above is a no-op against an existing file, so an already-built hv.db needs this
+            // column bolted on explicitly before replaceAll's INSERT can reference it.
+            this.addColumnIfMissing(table, "last_purchase_date", "TEXT");
+            this.addColumnIfMissing(table, "estimated_unit_price", "REAL");
+            this.addColumnIfMissing(table, "estimated_currency", "TEXT");
+            this.addColumnIfMissing(table, "estimated_cost_date", "TEXT");
+            this.addColumnIfMissing(table, "present_value_nic", "REAL");
+            this.addColumnIfMissing(table, "present_value_ppi", "REAL");
+            // PRIMARY KEY (project, code) only covers lookups that already know the project - a
+            // bare `WHERE code = ?` (getNullPriceCodes's dedup aside, every patchNullPrices call)
+            // can't use that index at all and falls back to a full table scan. Confirmed live:
+            // this was the actual bottleneck in scripts/patchLastPurchasePrices.ts, not the tree
+            // rollup - tens of thousands of single-code UPDATEs each scanning 700k-980k rows.
+            this.db.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_code ON ${table} (code)`);
+        }
+        for (const table of TREE_TABLES) {
+            this.db.exec(`
+                CREATE TABLE IF NOT EXISTS ${table} (
+                    project TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    level INTEGER NOT NULL,
+                    code TEXT NOT NULL,
+                    own_quantity REAL NOT NULL,
+                    total_quantity REAL NOT NULL,
+                    unit_price REAL,
+                    currency TEXT,
+                    last_purchase_date TEXT,
+                    is_computed_cost INTEGER NOT NULL DEFAULT 0,
+                    is_partial_cost INTEGER NOT NULL DEFAULT 0,
+                    raw_material TEXT,
+                    material TEXT,
+                    total_weight REAL,
+                    description TEXT,
+                    PRIMARY KEY (project, seq)
+                )
+            `);
+            // Added after rollUpTreeCosts started allowing partial sums - see its own comment.
+            this.addColumnIfMissing(table, "is_partial_cost", "INTEGER NOT NULL DEFAULT 0");
+            this.addColumnIfMissing(table, "estimated_unit_price", "REAL");
+            this.addColumnIfMissing(table, "estimated_currency", "TEXT");
+            this.addColumnIfMissing(table, "estimated_cost_date", "TEXT");
+            this.addColumnIfMissing(table, "present_value_nic", "REAL");
+            this.addColumnIfMissing(table, "present_value_ppi", "REAL");
+            this.db.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_code ON ${table} (code)`);
+        }
+    }
+    addColumnIfMissing(table, column, sqlType) {
+        const exists = this.db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
+        if (!exists) {
+            this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${sqlType}`);
+        }
+    }
+    /** Replaces a table's entire contents in one transaction - this is a from-scratch rebuild on
+     * every run, not an incremental sync, so stale (project, code) rows from a project that no
+     * longer explodes to a given component don't linger. */
+    replaceAll(table, rows) {
+        this.db.exec("BEGIN");
+        try {
+            this.db.exec(`DELETE FROM ${table}`);
+            const insert = this.db.prepare(`INSERT INTO ${table}
+                    (project, code, quantity, last_purchase_unit_price, currency, last_purchase_date, estimated_unit_price, estimated_currency, estimated_cost_date, present_value_nic, present_value_ppi, raw_material, material, total_weight, description)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+            for (const row of rows) {
+                insert.run(row.project, row.code, row.quantity, row.lastPurchaseUnitPrice, row.currency, row.lastPurchaseDate, row.estimatedUnitPrice, row.estimatedCurrency, row.estimatedCostDate, row.presentValueNic, row.presentValuePpi, row.rawMaterial, row.material, row.totalWeight, row.description);
+            }
+            this.db.exec("COMMIT");
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+    }
+    /** Same as replaceAll, but scoped to just `projects` (deletes only their existing rows before
+     * re-inserting) instead of wiping the whole table - for a targeted re-run of one or a few
+     * projects (e.g. scripts/buildHvDb.ts's `--project` flag, after a one-off PDM/LN failure)
+     * without discarding every other already-good project's data and re-fetching the whole run. */
+    replaceProjects(table, projects, rows) {
+        this.db.exec("BEGIN");
+        try {
+            const placeholders = projects.map(() => "?").join(", ");
+            this.db.prepare(`DELETE FROM ${table} WHERE project IN (${placeholders})`).run(...projects);
+            const insert = this.db.prepare(`INSERT INTO ${table}
+                    (project, code, quantity, last_purchase_unit_price, currency, last_purchase_date, estimated_unit_price, estimated_currency, estimated_cost_date, present_value_nic, present_value_ppi, raw_material, material, total_weight, description)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+            for (const row of rows) {
+                insert.run(row.project, row.code, row.quantity, row.lastPurchaseUnitPrice, row.currency, row.lastPurchaseDate, row.estimatedUnitPrice, row.estimatedCurrency, row.estimatedCostDate, row.presentValueNic, row.presentValuePpi, row.rawMaterial, row.material, row.totalWeight, row.description);
+            }
+            this.db.exec("COMMIT");
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+    }
+    /** Same replace-the-whole-table-in-one-transaction approach as replaceAll, for PDM_TREE/LN_TREE. */
+    replaceAllTree(table, rows) {
+        this.db.exec("BEGIN");
+        try {
+            this.db.exec(`DELETE FROM ${table}`);
+            const insert = this.db.prepare(`INSERT INTO ${table}
+                    (project, seq, level, code, own_quantity, total_quantity, unit_price, currency, last_purchase_date, is_computed_cost, is_partial_cost, estimated_unit_price, estimated_currency, estimated_cost_date, present_value_nic, present_value_ppi, raw_material, material, total_weight, description)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+            for (const row of rows) {
+                insert.run(row.project, row.seq, row.level, row.code, row.ownQuantity, row.totalQuantity, row.unitPrice, row.currency, row.lastPurchaseDate, row.isComputedCost ? 1 : 0, row.isPartialCost ? 1 : 0, row.estimatedUnitPrice, row.estimatedCurrency, row.estimatedCostDate, row.presentValueNic, row.presentValuePpi, row.rawMaterial, row.material, row.totalWeight, row.description);
+            }
+            this.db.exec("COMMIT");
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+    }
+    /** Tree counterpart to replaceProjects - scoped to `projects` instead of wiping PDM_TREE/LN_TREE
+     * entirely. */
+    replaceProjectsTree(table, projects, rows) {
+        this.db.exec("BEGIN");
+        try {
+            const placeholders = projects.map(() => "?").join(", ");
+            this.db.prepare(`DELETE FROM ${table} WHERE project IN (${placeholders})`).run(...projects);
+            const insert = this.db.prepare(`INSERT INTO ${table}
+                    (project, seq, level, code, own_quantity, total_quantity, unit_price, currency, last_purchase_date, is_computed_cost, is_partial_cost, estimated_unit_price, estimated_currency, estimated_cost_date, present_value_nic, present_value_ppi, raw_material, material, total_weight, description)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+            for (const row of rows) {
+                insert.run(row.project, row.seq, row.level, row.code, row.ownQuantity, row.totalQuantity, row.unitPrice, row.currency, row.lastPurchaseDate, row.isComputedCost ? 1 : 0, row.isPartialCost ? 1 : 0, row.estimatedUnitPrice, row.estimatedCurrency, row.estimatedCostDate, row.presentValueNic, row.presentValuePpi, row.rawMaterial, row.material, row.totalWeight, row.description);
+            }
+            this.db.exec("COMMIT");
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+    }
+    /** Numeric span of known HV project numbers across both tables (e.g. {min: 8718, max: 9301})
+     * - sizes the HV-range page's slider. Every project code is "HV" + 5 digits + an optional
+     * letter suffix for a project variant (e.g. "HV08770A"), so the numeric part is always
+     * chars 3-7. */
+    getProjectRange() {
+        const row = this.db
+            .prepare(`SELECT MIN(n) AS lo, MAX(n) AS hi FROM (
+                    SELECT CAST(SUBSTR(project, 3, 5) AS INTEGER) AS n FROM PDM
+                    UNION ALL
+                    SELECT CAST(SUBSTR(project, 3, 5) AS INTEGER) AS n FROM LN
+                )`)
+            .get();
+        return { min: row.lo ?? 0, max: row.hi ?? 0 };
+    }
+    /** Every row from `table` whose project's numeric part falls inside [from, to] - lets the
+     * frontend pull a whole range of projects' BOMs in one query instead of one per project.
+     * This is the flat, merged view: buildHvDb.ts already summed each project's full BOM tree
+     * down to (project, code, quantity) before writing it here, so there's no hierarchy to
+     * preserve - ordered by project then code so a given project's rows stay together. */
+    getRange(table, from, to) {
+        return this.db
+            .prepare(`SELECT project, code, quantity,
+                        last_purchase_unit_price AS lastPurchaseUnitPrice,
+                        currency, last_purchase_date AS lastPurchaseDate,
+                        estimated_unit_price AS estimatedUnitPrice, estimated_currency AS estimatedCurrency,
+                        estimated_cost_date AS estimatedCostDate,
+                        present_value_nic AS presentValueNic, present_value_ppi AS presentValuePpi,
+                        raw_material AS rawMaterial, material, total_weight AS totalWeight, description
+                 FROM ${table}
+                 WHERE CAST(SUBSTR(project, 3, 5) AS INTEGER) BETWEEN ? AND ?
+                 ORDER BY project, code`)
+            .all(from, to);
+    }
+    /** Same range filter as getRange, but against PDM_TREE/LN_TREE - every BOM row (not just
+     * leaves), ordered by (project, seq) so each project's own pre-order tree (and, within it,
+     * each of its top assemblies' own subtrees in turn) comes back intact; re-sorting by code
+     * like getRange does would destroy the hierarchy `level` depends on. */
+    getTreeRange(table, from, to) {
+        const rows = this.db
+            .prepare(`SELECT project, seq, level, code, own_quantity AS ownQuantity, total_quantity AS totalQuantity,
+                        unit_price AS unitPrice, currency, last_purchase_date AS lastPurchaseDate,
+                        is_computed_cost AS isComputedCost, is_partial_cost AS isPartialCost,
+                        estimated_unit_price AS estimatedUnitPrice, estimated_currency AS estimatedCurrency,
+                        estimated_cost_date AS estimatedCostDate,
+                        present_value_nic AS presentValueNic, present_value_ppi AS presentValuePpi,
+                        raw_material AS rawMaterial, material, total_weight AS totalWeight, description
+                 FROM ${table}
+                 WHERE CAST(SUBSTR(project, 3, 5) AS INTEGER) BETWEEN ? AND ?
+                 ORDER BY project, seq`)
+            .all(from, to);
+        return rows.map(toTreeRow);
+    }
+    /** Distinct codes in `table` with no recorded purchase price at all - the set
+     * scripts/patchLastPurchasePrices.ts re-checks against a freshly-fixed LN lookup without
+     * re-running the whole build. */
+    getNullPriceCodes(table) {
+        return this.db.prepare(`SELECT DISTINCT code FROM ${table} WHERE last_purchase_unit_price IS NULL`).all().map((row) => row.code);
+    }
+    /** Tree counterpart to getNullPriceCodes. */
+    getNullPriceCodesTree(table) {
+        return this.db.prepare(`SELECT DISTINCT code FROM ${table} WHERE unit_price IS NULL`).all().map((row) => row.code);
+    }
+    /** Every project in `table` with at least one unpriced node - scripts/patchLastPurchasePrices.ts
+     * re-reads each one's full tree, patches any node whose code now resolves, re-runs
+     * rollUpTreeCosts over the whole project, and writes it back via replaceProjectsTree. Broader
+     * than strictly necessary (a project might have other already-resolved nulls that still won't
+     * resolve) but cheap to re-check since it's pure local recompute, no PDM/LN calls. */
+    getProjectsWithNullPriceTree(table) {
+        return this.db.prepare(`SELECT DISTINCT project FROM ${table} WHERE unit_price IS NULL`).all().map((row) => row.project);
+    }
+    /** All of one project's tree rows, in their original pre-order (by seq) - unlike getTreeRange,
+     * matches on the exact project string rather than a numeric range, since a numeric range would
+     * also catch other lettered variants of the same project number (e.g. "HV08770A"/"HV08770C"). */
+    getTreeRowsForProject(table, project) {
+        const rows = this.db
+            .prepare(`SELECT project, seq, level, code, own_quantity AS ownQuantity, total_quantity AS totalQuantity,
+                        unit_price AS unitPrice, currency, last_purchase_date AS lastPurchaseDate,
+                        is_computed_cost AS isComputedCost, is_partial_cost AS isPartialCost,
+                        estimated_unit_price AS estimatedUnitPrice, estimated_currency AS estimatedCurrency,
+                        estimated_cost_date AS estimatedCostDate,
+                        present_value_nic AS presentValueNic, present_value_ppi AS presentValuePpi,
+                        raw_material AS rawMaterial, material, total_weight AS totalWeight, description
+                 FROM ${table}
+                 WHERE project = ?
+                 ORDER BY seq`)
+            .all(project);
+        return rows.map(toTreeRow);
+    }
+    /** Every row in a flat table, unfiltered - unlike getRange, not scoped to a project range.
+     * For scripts/patchPresentValues.ts's full-table backfill: present_value_nic/ppi are derived
+     * purely from each row's own already-stored price/currency/date, so no PDM/LN re-query is
+     * needed, just a read-compute-rewrite pass over everything via replaceAll. */
+    getAllRows(table) {
+        return this.db
+            .prepare(`SELECT project, code, quantity,
+                        last_purchase_unit_price AS lastPurchaseUnitPrice,
+                        currency, last_purchase_date AS lastPurchaseDate,
+                        estimated_unit_price AS estimatedUnitPrice, estimated_currency AS estimatedCurrency,
+                        estimated_cost_date AS estimatedCostDate,
+                        present_value_nic AS presentValueNic, present_value_ppi AS presentValuePpi,
+                        raw_material AS rawMaterial, material, total_weight AS totalWeight, description
+                 FROM ${table}
+                 ORDER BY project, code`)
+            .all();
+    }
+    /** Tree counterpart to getAllRows - every row in PDM_TREE/LN_TREE, ordered by (project, seq)
+     * to preserve each project's pre-order tree, same as getTreeRange. */
+    getAllTreeRows(table) {
+        const rows = this.db
+            .prepare(`SELECT project, seq, level, code, own_quantity AS ownQuantity, total_quantity AS totalQuantity,
+                        unit_price AS unitPrice, currency, last_purchase_date AS lastPurchaseDate,
+                        is_computed_cost AS isComputedCost, is_partial_cost AS isPartialCost,
+                        estimated_unit_price AS estimatedUnitPrice, estimated_currency AS estimatedCurrency,
+                        estimated_cost_date AS estimatedCostDate,
+                        present_value_nic AS presentValueNic, present_value_ppi AS presentValuePpi,
+                        raw_material AS rawMaterial, material, total_weight AS totalWeight, description
+                 FROM ${table}
+                 ORDER BY project, seq`)
+            .all();
+        return rows.map(toTreeRow);
+    }
+    /** Patches last_purchase_unit_price/currency/last_purchase_date in place for every row in a
+     * flat table whose code is a key of `updates` AND still has no price - everything else
+     * (quantity, description, material...) is left untouched. `updates` is keyed by the code
+     * exactly as stored (not the stripLeadingZero-normalized form getLastPurchaseBatch itself
+     * returns - the caller resolves that first, since the same normalized price can apply to
+     * several differently-padded stored codes). Returns how many rows actually changed. */
+    patchNullPrices(table, updates) {
+        let changed = 0;
+        this.db.exec("BEGIN");
+        try {
+            const stmt = this.db.prepare(`UPDATE ${table} SET last_purchase_unit_price = ?, currency = ?, last_purchase_date = ?
+                 WHERE code = ? AND last_purchase_unit_price IS NULL`);
+            for (const [code, update] of updates) {
+                const info = stmt.run(update.unitPrice, update.currency, update.lastPurchaseDate, code);
+                changed += Number(info.changes);
+            }
+            this.db.exec("COMMIT");
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+        return changed;
+    }
+    /** Distinct codes in a flat table with no price at all - neither a real purchase nor an
+     * already-patched estimated cost - the set scripts/patchLastPurchasePrices.ts re-checks
+     * against interface/erp_bom.ts's getItemCostBatch. Narrower than getNullPriceCodes (which
+     * would also include codes that already got an estimate from a previous run). */
+    getNullCostCodes(table) {
+        return this.db
+            .prepare(`SELECT DISTINCT code FROM ${table} WHERE last_purchase_unit_price IS NULL AND estimated_unit_price IS NULL`)
+            .all().map((row) => row.code);
+    }
+    /** Tree counterpart to getNullCostCodes. */
+    getNullCostCodesTree(table) {
+        return this.db
+            .prepare(`SELECT DISTINCT code FROM ${table} WHERE unit_price IS NULL AND estimated_unit_price IS NULL`)
+            .all().map((row) => row.code);
+    }
+    /** Patches estimated_unit_price/estimated_currency in place for every row whose code is a key
+     * of `updates` AND still has neither a real price nor an estimate - a plain code-keyed UPDATE
+     * across the whole table (unlike the tree price patch, this never needs a per-project
+     * rollUpTreeCosts re-run: rollUpTreeCosts deliberately never sums estimated costs, only real/
+     * rolled-up ones, so patching one node's estimate can't change any other node's value). Works
+     * identically for flat (HvSourceTable) and tree (HvTreeTable) tables since both share the same
+     * estimated_unit_price/estimated_currency column names. Returns how many rows changed. */
+    patchNullEstimates(table, updates) {
+        let changed = 0;
+        this.db.exec("BEGIN");
+        try {
+            const priceColumn = TREE_TABLES.includes(table) ? "unit_price" : "last_purchase_unit_price";
+            const stmt = this.db.prepare(`UPDATE ${table} SET estimated_unit_price = ?, estimated_currency = ?, estimated_cost_date = ?
+                 WHERE code = ? AND ${priceColumn} IS NULL AND estimated_unit_price IS NULL`);
+            for (const [code, update] of updates) {
+                const info = stmt.run(update.estimatedUnitPrice, update.estimatedCurrency, update.estimatedCostDate, code);
+                changed += Number(info.changes);
+            }
+            this.db.exec("COMMIT");
+        }
+        catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+        }
+        return changed;
+    }
+    close() {
+        this.db.close();
+    }
+}
+exports.HvDb = HvDb;
+//# sourceMappingURL=hv_db.js.map
